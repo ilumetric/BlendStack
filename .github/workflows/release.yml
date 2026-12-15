@@ -62,7 +62,8 @@ jobs:
           - name: windows
             os: windows-latest
           - name: macos
-            os: macos-latest
+            # Intel: the arm64 runners are often out of capacity. The build is universal.
+            os: macos-15-intel
           - name: linux
             os: ubuntu-22.04
     runs-on: ${{ matrix.os }}
