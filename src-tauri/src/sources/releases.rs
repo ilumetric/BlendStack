@@ -149,6 +149,7 @@ mod tests {
         let html = r#"<a href="blender-5.1.2-windows-x64.zip">blender-5.1.2-windows-x64.zip</a>                      19-May-2026 07:10           414370237
 <a href="blender-5.1.2-linux-x64.tar.xz">blender-5.1.2-linux-x64.tar.xz</a>                      19-May-2026 07:10           314370237
 <a href="blender-5.1.2-macos-arm64.dmg">blender-5.1.2-macos-arm64.dmg</a>                      19-May-2026 07:10           214370237
+<a href="blender-5.1.2-macos-x64.dmg">blender-5.1.2-macos-x64.dmg</a>                      19-May-2026 07:10           214370237
 <a href="blender-5.1.2.sha256">blender-5.1.2.sha256</a>                               19-May-2026 07:10                 777"#;
         let builds = parse_folder(html, "https://example/Blender5.1/");
         assert_eq!(builds.len(), 1);
