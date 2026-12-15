@@ -3,6 +3,7 @@
 use crate::model::{series, Channel, InstalledBuild, RemoteBuild};
 use crate::notifications::AppNotification;
 use crate::settings::{read_json, write_json};
+use crate::sources::JUST_FETCHED_SECS;
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -24,6 +25,9 @@ struct Seen {
 }
 
 const APP_CHECK_EVERY: i64 = 12 * 3600;
+/// Older releases that turn up in the list (Settings → show old versions,
+/// a folder that failed to load before) are not news.
+const RELEASE_NEWS_AGE: i64 = 30 * 86_400;
 
 pub fn spawn(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
@@ -31,9 +35,11 @@ pub fn spawn(app: AppHandle) {
         loop {
             let state = app.state::<AppState>();
             let interval = state.settings().check_interval_minutes;
-            if interval > 0 {
-                check(&app).await;
+            if interval == 0 {
+                state.watcher_wake.notified().await;
+                continue;
             }
+            check(&app).await;
             let wait = Duration::from_secs(u64::from(interval.max(5)) * 60);
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
@@ -43,8 +49,13 @@ pub fn spawn(app: AppHandle) {
     });
 }
 
+/// One check at a time: two would both read the same `seen.json` and
+/// announce everything new twice.
+static CHECKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Refreshes every list and notifies about what is new. Returns the new notifications.
 pub async fn check(app: &AppHandle) -> Vec<AppNotification> {
+    let _checking = CHECKING.lock().await;
     let state = app.state::<AppState>();
     let settings = state.settings();
     let installed = state.installed();
@@ -52,17 +63,23 @@ pub async fn check(app: &AppHandle) -> Vec<AppNotification> {
     let mut seen: Seen = read_json(&seen_file);
     let mut fresh = Vec::new();
 
+    let state = &*state;
+    let legacy = settings.show_legacy_stable;
     let wants_experimental = settings.notify_experimental
         || installed.iter().any(|b| b.channel == Channel::Experimental);
 
-    for channel in Channel::REMOTE {
-        if channel == Channel::Experimental && !wants_experimental {
-            continue;
-        }
+    let channels = Channel::REMOTE
+        .into_iter()
+        .filter(|&c| c != Channel::Experimental || wants_experimental);
+    let lists = futures_util::future::join_all(channels.map(|channel| async move {
         let list = state
             .cache
-            .builds(&state.http, channel, true, settings.show_legacy_stable)
+            .builds(&state.http, channel, JUST_FETCHED_SECS, legacy)
             .await;
+        (channel, list)
+    }))
+    .await;
+    for (channel, list) in lists {
         if list.error.is_some() || list.builds.is_empty() {
             continue;
         }
@@ -99,7 +116,7 @@ pub async fn check(app: &AppHandle) -> Vec<AppNotification> {
     let now = crate::model::now();
     if now - seen.app_checked > APP_CHECK_EVERY {
         seen.app_checked = now;
-        if let Ok(Some(update)) = crate::updater::available(&state).await {
+        if let Ok(Some(update)) = crate::updater::available(state).await {
             let _ = app.emit("app-update:available", &update);
             if seen.app_notified != update.version {
                 seen.app_notified = update.version.clone();
@@ -185,7 +202,11 @@ fn describe(
     for b in builds {
         match channel {
             Channel::Stable => {
-                if settings.notify_stable && new_keys.contains(&format!("v:{}", b.version)) {
+                let recent = crate::model::now() - b.date < RELEASE_NEWS_AGE;
+                if settings.notify_stable
+                    && recent
+                    && new_keys.contains(&format!("v:{}", b.version))
+                {
                     let body = if b.lts {
                         "New LTS release is available".into()
                     } else {
@@ -246,4 +267,34 @@ fn describe(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(version: &str, date: i64) -> RemoteBuild {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("stable:{version}"), "channel": "stable", "version": version,
+            "releaseCycle": "stable", "branch": "", "url": "", "fileName": "",
+            "fileSize": 0, "date": date, "lts": false,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn announces_only_recent_releases() {
+        let now = crate::model::now();
+        let builds = [release("5.2.1", now - 3600), release("2.79", 1_500_000_000)];
+        let keys = keys_for(Channel::Stable, &builds);
+        let news = describe(
+            Channel::Stable,
+            &builds,
+            &keys.iter().collect(),
+            &[],
+            &crate::settings::Settings::default(),
+        );
+        let titles: Vec<_> = news.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(titles, ["Blender 5.2.1"]);
+    }
 }

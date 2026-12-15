@@ -19,7 +19,7 @@ mod updater;
 mod watcher;
 mod window;
 
-use settings::{read_json, write_json, AppPaths, Settings};
+use settings::{write_json, AppPaths, Settings};
 use state::AppState;
 use tauri::{Emitter, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
@@ -66,7 +66,7 @@ fn already_running() -> bool {
 /// before any window exists, so a double-clicked file starts Blender right
 /// away. Returns the files the user has to pick a build for.
 fn open_without_ui(paths: &AppPaths, files: Vec<String>) -> Vec<String> {
-    let mut settings: Settings = read_json(&paths.settings_file());
+    let mut settings = Settings::load(&paths.settings_file());
     let installed = library::scan(&paths.library(&settings), &settings.external_builds);
     let mut rest = Vec::new();
     let mut launched = Vec::new();
@@ -158,7 +158,7 @@ pub fn run() {
             Some(vec![HIDDEN_FLAG]),
         ))
         .setup(move |app| {
-            let settings: Settings = read_json(&paths.settings_file());
+            let settings = Settings::load(&paths.settings_file());
             let library_dir = paths.library(&settings);
 
             let hidden = launched_hidden && settings.start_minimized;
@@ -191,7 +191,11 @@ pub fn run() {
             }
             builder.build()?;
 
-            std::thread::spawn(move || library::sweep(&library_dir));
+            let cache_dir = paths.cache_dir.clone();
+            std::thread::spawn(move || {
+                library::sweep(&library_dir);
+                recent::prune_thumbnails(&cache_dir);
+            });
             assoc::repair_in_background(app.handle());
             tray::create(app.handle())?;
             #[cfg(windows)]

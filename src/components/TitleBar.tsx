@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Bell,
@@ -16,13 +16,13 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import logo from "../assets/logo.svg";
-import { useStore, type Tab } from "../store";
+import { countNew, useStore, type Tab } from "../store";
 import { useT } from "../i18n";
 import { Segmented } from "./Segmented";
 import { Ring } from "./bits";
 import { DownloadsPopover } from "../views/DownloadsPopover";
 import { NotificationsPopover } from "../views/NotificationsPopover";
-import type { RemoteChannel } from "../lib/types";
+import { isActive } from "../lib/types";
 
 /** The Blender Foundation's official donation page. */
 const DEVELOPMENT_FUND = "https://fund.blender.org/";
@@ -47,6 +47,31 @@ function tabLabel(icon: ReactNode, text: string) {
   );
 }
 
+/** On its own because it redraws several times a second while downloading. */
+function DownloadsButton({ ref, open, onClick }: { ref: Ref<HTMLButtonElement>; open: boolean; onClick: () => void }) {
+  const tr = useT();
+  const downloads = useStore((s) => s.downloads);
+  const active = Object.values(downloads).filter(isActive);
+  let received = 0;
+  let total = 0;
+  for (const d of active) {
+    received += d.received;
+    total += d.total || d.build.fileSize;
+  }
+  return (
+    <button ref={ref} className={`icon-btn${open ? " active" : ""}`} title={tr("downloads.title")} onClick={onClick}>
+      {active.length > 0 ? (
+        <span className="ring-btn" style={{ width: 22, height: 22 }}>
+          <Ring value={total ? received / total : null} size={22} />
+          <Download size={11} strokeWidth={2.6} />
+        </span>
+      ) : (
+        <Download size={17} />
+      )}
+    </button>
+  );
+}
+
 type Panel = "downloads" | "notifications" | null;
 
 export function TitleBar() {
@@ -54,11 +79,9 @@ export function TitleBar() {
   const tab = useStore((s) => s.tab);
   const setTab = useStore((s) => s.setTab);
   const os = useStore((s) => s.system?.os);
-  const downloads = useStore((s) => s.downloads);
-  const notifications = useStore((s) => s.notifications);
-  const remote = useStore((s) => s.remote);
-  const news = useStore((s) => s.news.list);
-  const seen = useStore((s) => s.seen);
+  const unread = useStore((s) => s.notifications.some((n) => !n.read));
+  const buildsNew = useStore((s) => s.tab !== "builds" && (countNew(s, "stable") > 0 || countNew(s, "daily") > 0));
+  const newsNew = useStore((s) => s.tab !== "news" && !!s.news.list?.items.some((n) => n.date > s.seen.news));
   const chatUnread = useStore((s) => s.chatUnread);
   const setSettingsOpen = useStore((s) => s.setSettingsOpen);
   const [panel, setPanel] = useState<Panel>(null);
@@ -71,21 +94,17 @@ export function TitleBar() {
     const win = getCurrentWindow();
     const update = () => void win.isMaximized().then(setMaximized);
     update();
-    const un = win.onResized(update);
-    return () => void un.then((f) => f());
+    // Resizing sends a stream of events; the state matters once it settles.
+    let timer = 0;
+    const un = win.onResized(() => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(update, 60);
+    });
+    return () => {
+      window.clearTimeout(timer);
+      void un.then((f) => f());
+    };
   }, [os]);
-
-  const tasks = Object.values(downloads);
-  const active = tasks.filter((d) => ["queued", "downloading", "verifying", "extracting"].includes(d.state));
-  const totals = active.reduce(
-    (acc, d) => ({ received: acc.received + d.received, total: acc.total + (d.total || d.build.fileSize) }),
-    { received: 0, total: 0 },
-  );
-  const unread = notifications.filter((n) => !n.read).length;
-
-  const newIn = (c: RemoteChannel) => (remote[c].list?.builds ?? []).filter((b) => b.date > seen[c]).length;
-  const buildsNew = tab === "builds" ? 0 : newIn("stable") + newIn("daily");
-  const newsNew = tab !== "news" && (news?.items ?? []).some((n) => n.date > seen.news);
 
   const toggle = (p: Panel) => setPanel((cur) => (cur === p ? null : p));
   const win = getCurrentWindow();
@@ -104,7 +123,7 @@ export function TitleBar() {
           onChange={setTab}
           segments={[
             { value: "library", label: tabLabel(<LibraryBig size={16} />, tr("tab.library")), title: tr("tab.library") },
-            { value: "builds", label: tabLabel(<Boxes size={16} />, tr("tab.builds")), title: tr("tab.builds"), dot: buildsNew > 0 },
+            { value: "builds", label: tabLabel(<Boxes size={16} />, tr("tab.builds")), title: tr("tab.builds"), dot: buildsNew },
             { value: "news", label: tabLabel(<Newspaper size={16} />, tr("tab.news")), title: tr("tab.news"), dot: newsNew },
             {
               value: "chat",
@@ -127,21 +146,7 @@ export function TitleBar() {
         <button className="icon-btn github" title={tr("github.tooltip")} onClick={() => void api.openUrl(REPOSITORY)}>
           <GitHubMark size={16} />
         </button>
-        <button
-          ref={downloadsBtn}
-          className={`icon-btn${panel === "downloads" ? " active" : ""}`}
-          title={tr("downloads.title")}
-          onClick={() => toggle("downloads")}
-        >
-          {active.length > 0 ? (
-            <span className="ring-btn" style={{ width: 22, height: 22 }}>
-              <Ring value={totals.total ? totals.received / totals.total : null} size={22} />
-              <Download size={11} strokeWidth={2.6} />
-            </span>
-          ) : (
-            <Download size={17} />
-          )}
-        </button>
+        <DownloadsButton ref={downloadsBtn} open={panel === "downloads"} onClick={() => toggle("downloads")} />
         <button
           ref={bellBtn}
           className={`icon-btn${panel === "notifications" ? " active" : ""}`}
@@ -149,7 +154,7 @@ export function TitleBar() {
           onClick={() => toggle("notifications")}
         >
           <Bell size={17} />
-          {unread > 0 && <span className="dot" />}
+          {unread && <span className="dot" />}
         </button>
         <button className="icon-btn" title={`${tr("settings.title")} (Ctrl+,)`} onClick={() => setSettingsOpen(true)}>
           <Gear size={17} />

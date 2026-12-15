@@ -21,6 +21,7 @@ use crate::error::{msg, Result};
 use crate::notifications::{self, Target};
 use crate::state::AppState;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::webview::{NewWindowResponse, WebviewBuilder};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, Url, WebviewUrl};
@@ -32,12 +33,22 @@ const HOMESERVER: &str = "https://matrix.blender.org";
 const LABEL: &str = "chat";
 /// How long to wait for the browser to come back with a login token.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long a connection from the browser may take to send its request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 /// Background start waits for the app to settle first.
 const BACKGROUND_DELAY: Duration = Duration::from_secs(4);
 
 /// The chat is on screen (its tab is open).
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static UNREAD: AtomicU32 = AtomicU32::new(0);
+/// Held while the WebView is created, shown or hidden. The commands run on
+/// several threads: without it two could create it, or a hide could slip in
+/// before a slow creation and leave the chat on top of another tab.
+static WEBVIEW: Mutex<()> = Mutex::new(());
+
+fn lock_webview() -> MutexGuard<'static, ()> {
+    WEBVIEW.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The page's own web notifications are turned off: the app announces new
 /// messages itself, so they never come twice.
@@ -59,14 +70,20 @@ pub async fn chat_show(
 ) -> Result<()> {
     let position = LogicalPosition::new(x, y);
     let size = LogicalSize::new(width.max(1.0), height.max(1.0));
-    VISIBLE.store(true, Ordering::Relaxed);
-    if let Some(chat) = app.get_webview(LABEL) {
-        chat.set_position(position)?;
-        chat.set_size(size)?;
-        chat.show()?;
-        return Ok(());
+    VISIBLE.store(true, Ordering::SeqCst);
+    {
+        let _guard = lock_webview();
+        if !VISIBLE.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Some(chat) = app.get_webview(LABEL) {
+            chat.set_position(position)?;
+            chat.set_size(size)?;
+            chat.show()?;
+            return Ok(());
+        }
+        create(&app, &state, position, size)?;
     }
-    create(&app, &state, position, size)?;
     if !state.settings().chat_enabled {
         if let Ok(saved) = state.update_settings(|s| s.chat_enabled = true) {
             crate::state::emit_settings_changed(&app, &saved);
@@ -82,7 +99,11 @@ pub fn spawn_background(app: AppHandle) {
         tokio::time::sleep(BACKGROUND_DELAY).await;
         let state = app.state::<AppState>();
         let settings = state.settings();
-        if !(settings.chat_enabled && settings.notify_chat) || app.get_webview(LABEL).is_some() {
+        if !(settings.chat_enabled && settings.notify_chat) {
+            return;
+        }
+        let _guard = lock_webview();
+        if app.get_webview(LABEL).is_some() {
             return;
         }
         let created = create(
@@ -92,7 +113,7 @@ pub fn spawn_background(app: AppHandle) {
             LogicalSize::new(1.0, 1.0),
         );
         match created {
-            Ok(()) if !VISIBLE.load(Ordering::Relaxed) => {
+            Ok(()) if !VISIBLE.load(Ordering::SeqCst) => {
                 if let Some(chat) = app.get_webview(LABEL) {
                     let _ = chat.hide();
                 }
@@ -190,7 +211,7 @@ fn on_title(app: &AppHandle, title: &str) {
     if unread <= previous || !state.settings().notify_chat {
         return;
     }
-    let watching = VISIBLE.load(Ordering::Relaxed)
+    let watching = VISIBLE.load(Ordering::SeqCst)
         && app
             .get_webview_window("main")
             .and_then(|w| w.is_focused().ok())
@@ -211,7 +232,11 @@ fn on_title(app: &AppHandle, title: &str) {
 
 #[tauri::command]
 pub async fn chat_hide(app: AppHandle) -> Result<()> {
-    VISIBLE.store(false, Ordering::Relaxed);
+    VISIBLE.store(false, Ordering::SeqCst);
+    let _guard = lock_webview();
+    if VISIBLE.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     if let Some(chat) = app.get_webview(LABEL) {
         chat.hide()?;
     }
@@ -280,7 +305,10 @@ async fn wait_for_token(listener: &tokio::net::TcpListener) -> Result<String> {
     loop {
         let (mut socket, _) = listener.accept().await?;
         let mut buf = vec![0u8; 16 * 1024];
-        let n = socket.read(&mut buf).await?;
+        // Browsers open spare connections they may never use: don't wait on those.
+        let Ok(Ok(n)) = tokio::time::timeout(REQUEST_TIMEOUT, socket.read(&mut buf)).await else {
+            continue;
+        };
         let request = String::from_utf8_lossy(&buf[..n]);
         let path = request
             .lines()

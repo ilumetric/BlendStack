@@ -3,6 +3,7 @@
 use crate::model::{InstalledBuild, Version};
 use crate::state::AppState;
 use crate::watcher::cycle_label;
+use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
@@ -179,14 +180,21 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Rebuilds the menu off the calling thread: it scans the library on disk.
 pub fn refresh(app: &AppHandle) {
-    let Some(tray) = app.tray_by_id(TRAY_ID) else {
-        return;
-    };
-    match build_menu(app) {
-        Ok(menu) => {
-            let _ = tray.set_menu(Some(menu));
+    // In turn, so the menu from the latest state is the one that stays.
+    static REFRESHING: Mutex<()> = Mutex::new(());
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let _turn = REFRESHING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tray) = app.tray_by_id(TRAY_ID) else {
+            return;
+        };
+        match build_menu(&app) {
+            Ok(menu) => {
+                let _ = tray.set_menu(Some(menu));
+            }
+            Err(e) => log::warn!("tray menu refresh failed: {e}"),
         }
-        Err(e) => log::warn!("tray menu refresh failed: {e}"),
-    }
+    });
 }

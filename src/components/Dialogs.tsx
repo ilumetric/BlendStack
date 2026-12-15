@@ -39,12 +39,7 @@ function close() {
 }
 
 export function Backdrop({ onClose, children }: { onClose: () => void; children: ReactNode }) {
-  useOverlay();
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  useOverlay(true, onClose);
   return (
     <div className="backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       {children}

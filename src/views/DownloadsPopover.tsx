@@ -6,9 +6,7 @@ import { formatBytes, formatDuration } from "../lib/format";
 import { buildName } from "../lib/naming";
 import { Popover } from "../components/Popover";
 import { Glyph } from "../components/bits";
-import type { DownloadTask } from "../lib/types";
-
-const ACTIVE = ["queued", "downloading", "verifying", "extracting"];
+import { isActive, type DownloadTask } from "../lib/types";
 
 export function DownloadsPopover({ anchor, onClose }: { anchor: HTMLElement | null; onClose: () => void }) {
   const tr = useT();
@@ -20,7 +18,7 @@ export function DownloadsPopover({ anchor, onClose }: { anchor: HTMLElement | nu
   const launch = useStore((s) => s.launch);
 
   const tasks = Object.values(downloads).sort((a, b) => b.startedAt - a.startedAt);
-  const finished = tasks.some((t) => !ACTIVE.includes(t.state));
+  const finished = tasks.some((t) => !isActive(t));
 
   const clear = async () => {
     const left = await api.clearDownloads();
@@ -62,7 +60,7 @@ export function DownloadsPopover({ anchor, onClose }: { anchor: HTMLElement | nu
           </div>
         )}
         {tasks.map((task) => {
-          const active = ACTIVE.includes(task.state);
+          const active = isActive(task);
           const value =
             task.state === "downloading" && task.total
               ? task.received / task.total

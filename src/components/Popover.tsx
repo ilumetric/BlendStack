@@ -11,7 +11,7 @@ export function Popover({
   onClose: () => void;
   children: ReactNode;
 }) {
-  useOverlay();
+  useOverlay(true, onClose);
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ top: number; right: number }>({ top: 56, right: 12 });
 
@@ -28,13 +28,8 @@ export function Popover({
       if ((target as HTMLElement).closest?.(".menu, .backdrop")) return;
       onClose();
     };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("mousedown", onDown, true);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", onDown, true);
-      window.removeEventListener("keydown", onKey);
-    };
+    return () => window.removeEventListener("mousedown", onDown, true);
   }, [anchor, onClose]);
 
   return (

@@ -57,10 +57,24 @@ impl AppState {
 
     /// Applies a change and persists it.
     pub fn update_settings(&self, f: impl FnOnce(&mut Settings)) -> Result<Settings> {
+        self.try_update_settings(|s| {
+            f(s);
+            Ok(())
+        })
+    }
+
+    /// Like [`Self::update_settings`] for a change that can fail: then nothing
+    /// is kept, in memory or on disk.
+    pub fn try_update_settings(
+        &self,
+        f: impl FnOnce(&mut Settings) -> Result<()>,
+    ) -> Result<Settings> {
         let mut guard = self.settings.write().unwrap();
-        f(&mut guard);
-        write_json(&self.paths.settings_file(), &*guard)?;
-        Ok(guard.clone())
+        let mut next = guard.clone();
+        f(&mut next)?;
+        write_json(&self.paths.settings_file(), &next)?;
+        *guard = next.clone();
+        Ok(next)
     }
 
     pub fn library(&self) -> PathBuf {

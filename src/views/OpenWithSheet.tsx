@@ -10,20 +10,30 @@ import { Glyph } from "../components/bits";
 
 /** Picks a build for files dropped on the window, opened via "Open File…" or passed by the OS. */
 export function OpenWithSheet() {
+  const file = useStore((s) => s.openFiles[0]);
+  return file ? <Sheet file={file} /> : null;
+}
+
+function Sheet({ file }: { file: string }) {
   const tr = useT();
-  const files = useStore((s) => s.openFiles);
   const installed = useStore((s) => s.installed);
   const settings = useStore((s) => s.settings);
   const lists = useStore((s) => s.files);
   const launch = useStore((s) => s.launch);
-  const file = files[0];
 
   const builds = useMemo(() => sortInstalled(installed), [installed]);
   // Read from the file itself; the Library lists know it for their files already.
   const [savedWith, setSavedWith] = useState<string | null>(null);
   useEffect(() => {
+    let current = true;
     setSavedWith(null);
-    if (file) void api.fileSeries(file).then(setSavedWith, () => {});
+    api.fileSeries(file).then(
+      (s) => current && setSavedWith(s),
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
   }, [file]);
   const fileSeries =
     savedWith ??
@@ -39,7 +49,6 @@ export function OpenWithSheet() {
 
   useEffect(() => setSelected(suggested?.id ?? null), [file, suggested?.id]);
 
-  if (!file) return null;
   const name = file.split(/[\\/]/).pop() ?? file;
   const next = () => useStore.setState((s) => ({ openFiles: s.openFiles.slice(1) }));
   const go = async () => {

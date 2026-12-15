@@ -1,10 +1,11 @@
 //! Unpacking downloaded archives into the library.
 
 use crate::error::{msg, Result};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 pub const CANCELLED: &str = "cancelled";
 
@@ -69,7 +70,7 @@ fn finalize(staging: &Path, fallback: &Path, unwrap_single: bool) -> Result<Path
         (staging.to_path_buf(), fallback.to_path_buf())
     };
     if target.exists() {
-        fs::remove_dir_all(&target)?;
+        crate::library::discard(&target)?;
     }
     fs::rename(&source, &target)?;
     if staging.exists() {
@@ -88,6 +89,14 @@ fn extract_zip(
 
     // Pass 1: directory tree and the list of files, without decompressing anything.
     let mut files: Vec<(usize, PathBuf, u64)> = Vec::with_capacity(zip.len());
+    let mut dirs: HashSet<PathBuf> = HashSet::new();
+    let mut make_dir = |dir: &Path| -> Result<()> {
+        if !dirs.contains(dir) {
+            fs::create_dir_all(dir)?;
+            dirs.insert(dir.to_path_buf());
+        }
+        Ok(())
+    };
     for i in 0..zip.len() {
         let entry = zip.by_index_raw(i)?;
         let Some(rel) = entry.enclosed_name() else {
@@ -95,17 +104,18 @@ fn extract_zip(
         };
         let path = out.join(rel);
         if entry.is_dir() {
-            fs::create_dir_all(&path)?;
+            make_dir(&path)?;
         } else {
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                make_dir(parent)?;
             }
             files.push((i, path, entry.size()));
         }
     }
     drop(zip);
 
-    // Pass 2: decompress in parallel; each worker owns its own archive handle.
+    // Pass 2: decompress in parallel; each worker owns its own archive handle
+    // and takes the next largest file, so they all finish at about the same time.
     let total: u64 = files.iter().map(|f| f.2).sum::<u64>().max(1);
     let done = AtomicU64::new(0);
     let workers = std::thread::available_parallelism()
@@ -113,37 +123,36 @@ fn extract_zip(
         .unwrap_or(4)
         .clamp(1, 8);
     files.sort_by_key(|f| std::cmp::Reverse(f.2));
-    let mut buckets: Vec<Vec<(usize, PathBuf, u64)>> = vec![Vec::new(); workers];
-    for (n, f) in files.into_iter().enumerate() {
-        buckets[n % workers].push(f);
-    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let work = || -> Result<()> {
+        let mut zip = zip::ZipArchive::new(BufReader::new(File::open(archive)?))?;
+        while let Some((i, path, size)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(msg(CANCELLED));
+            }
+            // Another worker's error fails the whole archive.
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut entry = zip.by_index(*i)?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, File::create(path)?);
+            std::io::copy(&mut entry, &mut writer)?;
+            writer.flush()?;
+            #[cfg(unix)]
+            if let Some(mode) = entry.unix_mode() {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            }
+            let d = done.fetch_add(*size, Ordering::Relaxed) + size;
+            progress(d as f64 / total as f64);
+        }
+        Ok(())
+    };
 
     std::thread::scope(|scope| -> Result<()> {
-        let handles: Vec<_> = buckets
-            .into_iter()
-            .map(|bucket| {
-                let done = &done;
-                scope.spawn(move || -> Result<()> {
-                    let mut zip = zip::ZipArchive::new(BufReader::new(File::open(archive)?))?;
-                    for (i, path, size) in bucket {
-                        if cancel.load(Ordering::Relaxed) {
-                            return Err(msg(CANCELLED));
-                        }
-                        let mut entry = zip.by_index(i)?;
-                        let mut writer = BufWriter::with_capacity(256 * 1024, File::create(&path)?);
-                        std::io::copy(&mut entry, &mut writer)?;
-                        writer.flush()?;
-                        #[cfg(unix)]
-                        if let Some(mode) = entry.unix_mode() {
-                            use std::os::unix::fs::PermissionsExt;
-                            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
-                        }
-                        let d = done.fetch_add(size, Ordering::Relaxed) + size;
-                        progress(d as f64 / total as f64);
-                    }
-                    Ok(())
-                })
-            })
+        let handles: Vec<_> = (0..workers)
+            .map(|_| scope.spawn(|| work().inspect_err(|_| failed.store(true, Ordering::Relaxed))))
             .collect();
         for h in handles {
             h.join().map_err(|_| msg("extraction worker crashed"))??;
@@ -223,4 +232,42 @@ fn extract_dmg(archive: &Path, out: &Path) -> Result<()> {
 #[cfg(not(target_os = "macos"))]
 fn extract_dmg(_archive: &Path, _out: &Path) -> Result<()> {
     Err(msg("disk images are only supported on macOS"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpacks_a_zip_into_its_own_folder() {
+        let root = std::env::temp_dir().join(format!("bs-zip-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let archive = root.join("blender-9.9.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for i in 0..40 {
+            zip.start_file(format!("blender-9.9/data/{}/{i}.txt", i % 3), options)
+                .unwrap();
+            zip.write_all("x".repeat(i).as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let library = root.join("stable");
+        let cancel = AtomicBool::new(false);
+        // Twice: installing over an existing folder replaces it.
+        for _ in 0..2 {
+            let dir = extract(&archive, &library, &cancel, &|_| {}).unwrap();
+            assert_eq!(dir, library.join("blender-9.9"));
+        }
+        let size = fs::metadata(library.join("blender-9.9/data/0/39.txt"))
+            .unwrap()
+            .len();
+        cancel.store(true, Ordering::Relaxed);
+        let cancelled = extract(&archive, &library, &cancel, &|_| {}).is_err();
+        let folders = fs::read_dir(&library).unwrap().count();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(size, 39);
+        assert!(cancelled);
+        assert_eq!(folders, 1);
+    }
 }

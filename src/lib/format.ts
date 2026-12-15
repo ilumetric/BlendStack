@@ -1,3 +1,20 @@
+/** Creating an `Intl` formatter is slow; lists format hundreds of values. */
+function cached<T>(create: (lang: string) => T): (lang: string) => T {
+  const byLang = new Map<string, T>();
+  return (lang) => {
+    let formatter = byLang.get(lang);
+    if (!formatter) byLang.set(lang, (formatter = create(lang)));
+    return formatter;
+  };
+}
+
+const whole = cached((lang) => new Intl.NumberFormat(lang, { maximumFractionDigits: 0 }));
+const decimal = cached((lang) => new Intl.NumberFormat(lang, { maximumFractionDigits: 1 }));
+const relative = cached((lang) => new Intl.RelativeTimeFormat(lang, { numeric: "auto", style: "short" }));
+const date = cached((lang) => new Intl.DateTimeFormat(lang, { day: "numeric", month: "short", year: "numeric" }));
+const inSeconds = cached((lang) => new Intl.NumberFormat(lang, { style: "unit", unit: "second" }));
+const inMinutes = cached((lang) => new Intl.NumberFormat(lang, { style: "unit", unit: "minute" }));
+
 export function formatBytes(bytes: number, lang: string): string {
   if (!bytes || bytes < 0) return "—";
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -7,8 +24,8 @@ export function formatBytes(bytes: number, lang: string): string {
     v /= 1024;
     i++;
   }
-  const digits = v >= 100 || i === 0 ? 0 : 1;
-  return `${v.toLocaleString(lang, { maximumFractionDigits: digits })} ${units[i]}`;
+  const number = v >= 100 || i === 0 ? whole(lang) : decimal(lang);
+  return `${number.format(v)} ${units[i]}`;
 }
 
 const DIVISIONS: { amount: number; unit: Intl.RelativeTimeFormatUnit }[] = [
@@ -24,7 +41,7 @@ const DIVISIONS: { amount: number; unit: Intl.RelativeTimeFormatUnit }[] = [
 /** "5 minutes ago", localized. `unixSeconds` may be 0 for unknown. */
 export function relativeTime(unixSeconds: number, lang: string): string {
   if (!unixSeconds) return "";
-  const rtf = new Intl.RelativeTimeFormat(lang, { numeric: "auto", style: "short" });
+  const rtf = relative(lang);
   let duration = unixSeconds - Date.now() / 1000;
   if (Math.abs(duration) < 45) return rtf.format(0, "second");
   for (const d of DIVISIONS) {
@@ -36,16 +53,11 @@ export function relativeTime(unixSeconds: number, lang: string): string {
 
 export function formatDate(unixSeconds: number, lang: string): string {
   if (!unixSeconds) return "";
-  return new Date(unixSeconds * 1000).toLocaleDateString(lang, {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  });
+  return date(lang).format(unixSeconds * 1000);
 }
 
 export function formatDuration(seconds: number, lang: string): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "";
-  if (seconds < 60) return new Intl.NumberFormat(lang, { style: "unit", unit: "second" }).format(Math.ceil(seconds));
-  const minutes = Math.ceil(seconds / 60);
-  return new Intl.NumberFormat(lang, { style: "unit", unit: "minute" }).format(minutes);
+  if (seconds < 60) return inSeconds(lang).format(Math.ceil(seconds));
+  return inMinutes(lang).format(Math.ceil(seconds / 60));
 }

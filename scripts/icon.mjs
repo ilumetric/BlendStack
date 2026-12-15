@@ -78,18 +78,18 @@ tones.forEach((tone, i) => {
   // Soft shadow on the tile below.
   layers.push(`
   <g transform="translate(0 ${(DEPTH + 18).toFixed(1)})" filter="url(#shadow)" opacity="0.5">
-    <path transform="${project(cy)}" d="${TILE}" fill="#000"/>
+    <use href="#t" transform="${project(cy)}" fill="#000"/>
   </g>`);
   // Thickness: the face swept downwards.
   const sweep = [];
-  for (let d = Math.round(DEPTH); d > 0; d -= 2) sweep.push(`<path transform="translate(0 ${d}) ${project(cy)}" d="${TILE}"/>`);
+  for (let d = Math.round(DEPTH); d > 0; d -= 2) sweep.push(`<use href="#t" transform="translate(0 ${d}) ${project(cy)}"/>`);
   layers.push(`
   <g fill="${side}">${sweep.join("")}</g>`);
   // Face: gradient, offset Blender silhouette (as in `.glyph-mark`), gloss.
   const markScale = 124 / MARK_VIEWBOX.w;
   layers.push(`
   <g transform="${project(cy)}">
-    <path d="${TILE}" fill="url(#g-${tone.id})"/>
+    <use href="#t" fill="url(#g-${tone.id})"/>
     <g clip-path="url(#tile)">
       <g transform="translate(-6 22) scale(${markScale.toFixed(5)}) translate(${-MARK_VIEWBOX.x} ${-MARK_VIEWBOX.y})" fill="#000" fill-opacity="0.22">
         ${markPaths.map((d) => `<path d="${d}"/>`).join("\n        ")}
@@ -106,7 +106,8 @@ const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
       <stop offset="0" stop-color="#ffffff" stop-opacity="0.18"/>
       <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
     </linearGradient>
-    <clipPath id="tile"><path d="${TILE}"/></clipPath>
+    <path id="t" d="${TILE}"/>
+    <clipPath id="tile"><use href="#t"/></clipPath>
     <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
       <feGaussianBlur stdDeviation="16"/>
     </filter>${defs.join("")}

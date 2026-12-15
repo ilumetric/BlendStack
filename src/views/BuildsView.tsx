@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, CloudOff, FileText, GitPullRequest, Loader2, MoreHorizontal, RefreshCw, Search } from "lucide-react";
-import { useStore } from "../store";
+import { countNew, useStore } from "../store";
 import { useT, type Translate } from "../i18n";
 import { api } from "../lib/api";
 import { compareVersions, normalizeCycle, prNumber, prUrl, releaseNotesUrl, series, tone } from "../lib/builds";
@@ -28,7 +28,9 @@ function groupBuilds(channel: RemoteChannel, builds: RemoteBuild[], tr: Translat
     const bySeries = new Map<string, RemoteBuild[]>();
     for (const b of builds) {
       const s = series(b.version);
-      bySeries.set(s, [...(bySeries.get(s) ?? []), b]);
+      const list = bySeries.get(s);
+      if (list) list.push(b);
+      else bySeries.set(s, [b]);
     }
     return [...bySeries.entries()]
       .sort((a, b) => compareVersions(b[0], a[0]))
@@ -46,7 +48,9 @@ function groupBuilds(channel: RemoteChannel, builds: RemoteBuild[], tr: Translat
     const byCycle = new Map<string, RemoteBuild[]>();
     for (const b of builds) {
       const c = normalizeCycle(b.releaseCycle);
-      byCycle.set(c, [...(byCycle.get(c) ?? []), b]);
+      const list = byCycle.get(c);
+      if (list) list.push(b);
+      else byCycle.set(c, [b]);
     }
     return order
       .filter((c) => byCycle.has(c))
@@ -62,7 +66,7 @@ function groupBuilds(channel: RemoteChannel, builds: RemoteBuild[], tr: Translat
   return [{ key: "all", title: "", tags: [], builds: sorted, collapsible: false }];
 }
 
-function RemoteRow({
+const RemoteRow = memo(function RemoteRow({
   build,
   isNew,
   focused,
@@ -135,9 +139,9 @@ function RemoteRow({
       </div>
     </div>
   );
-}
+});
 
-function GroupCard({ group, prevSeen, focus }: { group: Group; prevSeen: number; focus: string | null }) {
+const GroupCard = memo(function GroupCard({ group, prevSeen, focus }: { group: Group; prevSeen: number; focus: string | null }) {
   const tr = useT();
   const [expanded, setExpanded] = useState(false);
   const installed = useStore((s) => s.installed);
@@ -180,23 +184,23 @@ function GroupCard({ group, prevSeen, focus }: { group: Group; prevSeen: number;
       ))}
     </section>
   );
-}
+});
 
 export function BuildsView() {
   const tr = useT();
   const lang = useStore((s) => s.lang);
   const channel = useStore((s) => s.buildsChannel);
   const setChannel = useStore((s) => s.setBuildsChannel);
-  const remote = useStore((s) => s.remote);
   const loadBuilds = useStore((s) => s.loadBuilds);
-  const prevSeen = useStore((s) => s.prevSeen);
-  const seen = useStore((s) => s.seen);
+  const prevSeen = useStore((s) => s.prevSeen[s.buildsChannel]);
+  const newStable = useStore((s) => (s.buildsChannel === "stable" ? 0 : countNew(s, "stable")));
+  const newDaily = useStore((s) => (s.buildsChannel === "daily" ? 0 : countNew(s, "daily")));
   const focus = useStore((s) => s.focusBuild);
   const [query, setQuery] = useState("");
-  const { list, loading } = remote[channel];
+  const { list, loading } = useStore((s) => s.remote[s.buildsChannel]);
 
   useEffect(() => {
-    if (!remote[channel].list && !remote[channel].loading) void loadBuilds(channel);
+    if (!list && !loading) void loadBuilds(channel);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [channel]);
 
@@ -216,9 +220,6 @@ export function BuildsView() {
     return groupBuilds(channel, builds, tr);
   }, [list, query, channel, tr]);
 
-  const newCount = (c: RemoteChannel) =>
-    c === channel ? 0 : (remote[c].list?.builds ?? []).filter((b) => b.date > seen[c]).length;
-
   return (
     <div className="view builds">
       <div className="toolbar">
@@ -229,8 +230,8 @@ export function BuildsView() {
             setQuery("");
           }}
           segments={[
-            { value: "stable", label: tr("channel.stable"), badge: newCount("stable") },
-            { value: "daily", label: tr("channel.daily"), badge: newCount("daily") },
+            { value: "stable", label: tr("channel.stable"), badge: newStable },
+            { value: "daily", label: tr("channel.daily"), badge: newDaily },
             { value: "experimental", label: tr("channel.experimental") },
           ]}
         />
@@ -271,7 +272,7 @@ export function BuildsView() {
         {groups
           .filter((g) => g.builds.length)
           .map((g) => (
-            <GroupCard key={`${channel}-${g.key}`} group={g} prevSeen={prevSeen[channel]} focus={focus} />
+            <GroupCard key={`${channel}-${g.key}`} group={g} prevSeen={prevSeen} focus={focus} />
           ))}
       </div>
     </div>

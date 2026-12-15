@@ -8,7 +8,7 @@ use crate::state::{emit_library_changed, emit_settings_changed, AppState};
 use futures_util::StreamExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -59,9 +59,36 @@ pub struct DownloadTask {
     pub started_at: i64,
 }
 
+/// Cancellation that also wakes a task waiting for a slot, the network or a retry.
+#[derive(Default)]
+struct Cancel {
+    flag: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl Cancel {
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_set(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    /// Completes once cancelled.
+    async fn wait(&self) {
+        // Created before the check, so a cancel in between still wakes it.
+        let notified = self.notify.notified();
+        if !self.is_set() {
+            notified.await;
+        }
+    }
+}
+
 struct Entry {
     task: DownloadTask,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Cancel>,
 }
 
 pub struct Downloads {
@@ -104,7 +131,7 @@ impl Downloads {
             .iter()
             .find(|e| e.task.id == id)
         {
-            e.cancel.store(true, Ordering::Relaxed);
+            e.cancel.cancel();
         }
     }
 
@@ -154,7 +181,7 @@ pub fn start(app: &AppHandle, build: RemoteBuild, replaces: Option<String>) -> D
         };
         entries.push(Entry {
             task: task.clone(),
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::default(),
         });
         task
     };
@@ -175,9 +202,11 @@ async fn run(app: AppHandle, id: String) {
             None => return,
         }
     };
-    let _permit = state.downloads.slots.clone().acquire_owned().await;
-
-    let result = if cancel.load(Ordering::Relaxed) {
+    let permit = tokio::select! {
+        permit = state.downloads.slots.acquire() => permit.ok(),
+        _ = cancel.wait() => None,
+    };
+    let result = if permit.is_none() || cancel.is_set() {
         Err(msg(CANCELLED))
     } else {
         install(&app, &id, &cancel).await
@@ -196,7 +225,7 @@ async fn run(app: AppHandle, id: String) {
             crate::assoc::repair_in_background(&app);
         }
         Err(e) => {
-            let cancelled = cancel.load(Ordering::Relaxed);
+            let cancelled = cancel.is_set();
             if !cancelled {
                 log::error!("install of {id} failed: {e}");
             }
@@ -213,7 +242,7 @@ async fn run(app: AppHandle, id: String) {
     }
 }
 
-async fn install(app: &AppHandle, id: &str, cancel: &Arc<AtomicBool>) -> Result<InstalledBuild> {
+async fn install(app: &AppHandle, id: &str, cancel: &Arc<Cancel>) -> Result<InstalledBuild> {
     let state = app.state::<AppState>();
     let (build, replaces) = {
         let entries = state.downloads.entries.lock().unwrap();
@@ -225,23 +254,29 @@ async fn install(app: &AppHandle, id: &str, cancel: &Arc<AtomicBool>) -> Result<
     };
     let settings = state.settings();
     let library_dir = state.paths.library(&settings);
-    let downloads_dir = library_dir.join(".downloads");
+    let downloads_dir = library_dir.join(library::DOWNLOADS_DIR);
     tokio::fs::create_dir_all(&downloads_dir).await?;
     let part = downloads_dir.join(format!("{}.part", build.file_name));
     let archive = downloads_dir.join(&build.file_name);
 
-    // 1. Download (resumable).
-    state
-        .downloads
-        .update(app, id, |t| t.state = TaskState::Downloading);
-    let digest = download_with_retries(app, id, &build, &part, cancel)
-        .await
-        .inspect_err(|_| {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = std::fs::remove_file(&part);
-            }
-        })?;
-    tokio::fs::rename(&part, &archive).await?;
+    // 1. Download (resumable), unless the archive was kept from before.
+    let digest = match kept_archive(app, id, &build, &archive).await {
+        Some(digest) => digest,
+        None => {
+            state
+                .downloads
+                .update(app, id, |t| t.state = TaskState::Downloading);
+            let digest = tokio::select! {
+                result = download_with_retries(app, id, &build, &part) => result?,
+                _ = cancel.wait() => {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    return Err(msg(CANCELLED));
+                }
+            };
+            tokio::fs::rename(&part, &archive).await?;
+            digest
+        }
+    };
 
     // 2. Verify against the official checksum when one is published.
     if let Some(url) = &build.sha256_url {
@@ -283,11 +318,17 @@ async fn install(app: &AppHandle, id: &str, cancel: &Arc<AtomicBool>) -> Result<
                         .update(&app, &id, |t| t.progress = p);
                 }
             };
-            extract::extract(&archive, &dest_root, &cancel, &report)
+            extract::extract(&archive, &dest_root, &cancel.flag, &report)
         })
         .await
-        .map_err(|e| msg(format!("extraction task failed: {e}")))??
+        .map_err(|e| msg(format!("extraction task failed: {e}")))
+        .and_then(|result| result)
     };
+    // An archive that did not unpack is no use to the next attempt.
+    if !settings.keep_archives || (final_dir.is_err() && !cancel.is_set()) {
+        let _ = tokio::fs::remove_file(&archive).await;
+    }
+    let final_dir = final_dir?;
 
     // 4. Record what was installed.
     let folder = final_dir
@@ -317,9 +358,6 @@ async fn install(app: &AppHandle, id: &str, cancel: &Arc<AtomicBool>) -> Result<
         return Err(msg("the archive does not contain a Blender executable"));
     }
     library::write_manifest(&final_dir, &installed)?;
-    if !settings.keep_archives {
-        let _ = tokio::fs::remove_file(&archive).await;
-    }
 
     // 5. Replace the build this one updates.
     if let Some(old_id) = replaces.filter(|old| *old != installed.id) {
@@ -341,19 +379,57 @@ async fn install(app: &AppHandle, id: &str, cancel: &Arc<AtomicBool>) -> Result<
     Ok(installed)
 }
 
+/// SHA-256 of a complete archive left by an earlier install ("Keep archives"),
+/// so reinstalling that build needs no download. Only used when the official
+/// checksum can confirm it.
+async fn kept_archive(
+    app: &AppHandle,
+    id: &str,
+    build: &RemoteBuild,
+    archive: &Path,
+) -> Option<String> {
+    let size = tokio::fs::metadata(archive).await.ok()?.len();
+    if size == 0 || size != build.file_size || build.sha256_url.is_none() {
+        return None;
+    }
+    app.state::<AppState>().downloads.update(app, id, |t| {
+        t.state = TaskState::Verifying;
+        t.received = size;
+    });
+    let path = archive.to_path_buf();
+    let hasher = tauri::async_runtime::spawn_blocking(move || hash_file(&path))
+        .await
+        .ok()?
+        .ok()?;
+    Some(hex::encode(hasher.finalize()))
+}
+
+async fn size_of(path: &Path) -> u64 {
+    tokio::fs::metadata(path).await.map_or(0, |m| m.len())
+}
+
 async fn download_with_retries(
     app: &AppHandle,
     id: &str,
     build: &RemoteBuild,
     part: &Path,
-    cancel: &AtomicBool,
 ) -> Result<String> {
     let mut attempt = 0;
+    let mut reached = size_of(part).await;
     loop {
-        match download(app, id, build, part, cancel).await {
+        match download(app, id, build, part).await {
             Ok(d) => return Ok(d),
-            Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
-            Err(e) if attempt < MAX_RETRIES && is_transient(&e) => {
+            Err(e) if is_transient(&e) => {
+                // Only attempts that get nowhere count: a long download over a
+                // shaky connection may drop many times and still finish.
+                let size = size_of(part).await;
+                if size > reached {
+                    attempt = 0;
+                    reached = size;
+                }
+                if attempt >= MAX_RETRIES {
+                    return Err(e);
+                }
                 attempt += 1;
                 log::warn!("download of {id} interrupted ({e}), retry {attempt}");
                 tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
@@ -369,6 +445,8 @@ fn is_transient(e: &Error) -> bool {
             h.is_timeout()
                 || h.is_connect()
                 || h.is_body()
+                // A connection lost in the middle of the body.
+                || h.is_decode()
                 || h.is_request()
                 || h.status().is_some_and(|s| s.is_server_error())
         }
@@ -379,19 +457,14 @@ fn is_transient(e: &Error) -> bool {
 }
 
 /// Streams the file to `part`, resuming from what is already there. Returns the SHA-256.
-async fn download(
-    app: &AppHandle,
-    id: &str,
-    build: &RemoteBuild,
-    part: &Path,
-    cancel: &AtomicBool,
-) -> Result<String> {
+async fn download(app: &AppHandle, id: &str, build: &RemoteBuild, part: &Path) -> Result<String> {
     let state = app.state::<AppState>();
-    let existing = tokio::fs::metadata(part)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let mut request = state.http.get(&build.url);
+    let existing = size_of(part).await;
+    // The archive as it is: sizes and ranges must refer to the file itself.
+    let mut request = state
+        .http
+        .get(&build.url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
     if existing > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={existing}-"));
     }
@@ -432,10 +505,14 @@ async fn download(
     let mut window_bytes = 0u64;
     let mut speed = 0.0f64;
     while let Some(chunk) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(msg(CANCELLED));
-        }
-        let chunk = chunk?;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(e) => {
+                // Keep what arrived for the next attempt.
+                writer.flush().await?;
+                return Err(e.into());
+            }
+        };
         hasher.update(&chunk);
         writer.write_all(&chunk).await?;
         received += chunk.len() as u64;
@@ -467,7 +544,7 @@ async fn download(
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn hash_file(path: &PathBuf) -> Result<Sha256> {
+fn hash_file(path: &Path) -> Result<Sha256> {
     let mut hasher = Sha256::new();
     let mut file = std::fs::File::open(path)?;
     std::io::copy(&mut file, &mut hasher)?;
@@ -507,7 +584,24 @@ fn parse_checksum(text: &str, file_name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_checksum;
+    use super::{parse_checksum, Cancel};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancel_wakes_waiting_tasks() {
+        let cancel = Arc::new(Cancel::default());
+        let waiting = tokio::spawn({
+            let cancel = cancel.clone();
+            async move { cancel.wait().await }
+        });
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, waiting).await.unwrap().unwrap();
+        // Already cancelled: returns at once.
+        tokio::time::timeout(limit, cancel.wait()).await.unwrap();
+    }
 
     #[test]
     fn parses_checksum_files() {

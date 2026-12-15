@@ -5,8 +5,11 @@ use crate::model::{Channel, InstalledBuild, Version};
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 pub const MANIFEST: &str = ".blendstack.json";
+/// Archives and partial downloads, inside the library folder.
+pub const DOWNLOADS_DIR: &str = ".downloads";
 
 static DAILY_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"blender-(\d+\.\d+\.\d+)-([a-z]+)\+(.+?)\.([0-9a-f]{12})-").unwrap()
@@ -204,7 +207,12 @@ pub fn remove(library: &Path, build: &InstalledBuild) -> Result<()> {
     if !canonical_dir.starts_with(&canonical_lib) || canonical_dir == canonical_lib {
         return Err(msg("refusing to delete a folder outside the library"));
     }
-    // Rename first so a half-deleted build never shows up as installed.
+    discard(&dir)
+}
+
+/// Deletes a build folder. It is renamed first, so a half-deleted build never
+/// shows up as installed and one that is running stays untouched.
+pub fn discard(dir: &Path) -> Result<()> {
     let trash = dir.with_file_name(format!(
         ".trash-{}-{}",
         dir.file_name()
@@ -212,15 +220,17 @@ pub fn remove(library: &Path, build: &InstalledBuild) -> Result<()> {
             .unwrap_or_default(),
         crate::model::now()
     ));
-    let target = match std::fs::rename(&dir, &trash) {
-        Ok(()) => trash,
-        Err(e) if is_in_use(&e) => {
-            return Err(msg("this build is in use — close Blender and try again"));
+    match std::fs::rename(dir, &trash) {
+        Ok(()) => {
+            // The build is gone either way; `sweep` deletes what is left.
+            if let Err(e) = std::fs::remove_dir_all(&trash) {
+                log::warn!("could not empty {}: {e}", trash.display());
+            }
+            Ok(())
         }
-        Err(_) => dir,
-    };
-    std::fs::remove_dir_all(&target)?;
-    Ok(())
+        Err(e) if is_in_use(&e) => Err(msg("this build is in use — close Blender and try again")),
+        Err(_) => Ok(std::fs::remove_dir_all(dir)?),
+    }
 }
 
 fn is_in_use(e: &std::io::Error) -> bool {
@@ -247,9 +257,18 @@ pub fn move_all(from: &Path, to: &Path) -> Result<usize> {
                 continue;
             }
             if std::fs::rename(e.path(), &dest).is_err() {
-                // Different volume: copy, then remove the original.
-                copy_dir(&e.path(), &dest)?;
-                std::fs::remove_dir_all(e.path())?;
+                // Different volume: copy, then remove the original. The copy gets
+                // its name once complete, so an interrupted one is never listed.
+                let staging = dest_root.join(format!(".staging-{}", name.to_string_lossy()));
+                if staging.exists() {
+                    std::fs::remove_dir_all(&staging)?;
+                }
+                if let Err(err) = copy_dir(&e.path(), &staging) {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(err);
+                }
+                std::fs::rename(&staging, &dest)?;
+                discard(&e.path())?;
             }
             moved += 1;
         }
@@ -259,19 +278,40 @@ pub fn move_all(from: &Path, to: &Path) -> Result<usize> {
 
 fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from)?.flatten() {
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
         let target = to.join(e.file_name());
-        if e.file_type()?.is_dir() {
+        let kind = e.file_type()?;
+        if kind.is_dir() {
             copy_dir(&e.path(), &target)?;
-        } else {
-            std::fs::copy(e.path(), &target)?;
+            continue;
         }
+        #[cfg(unix)]
+        if kind.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(e.path())?, &target)?;
+            continue;
+        }
+        std::fs::copy(e.path(), &target)?;
     }
     Ok(())
 }
 
+/// Partial downloads are kept this long so they can be resumed.
+const PARTIAL_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 3600);
+
 /// Cleans up leftovers of interrupted installs and deletions.
 pub fn sweep(library: &Path) {
+    if let Ok(entries) = std::fs::read_dir(library.join(DOWNLOADS_DIR)) {
+        for e in entries.flatten() {
+            let stale = e.path().extension().is_some_and(|x| x == "part")
+                && e.metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > PARTIAL_MAX_AGE));
+            if stale {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     for channel in Channel::REMOTE {
         let Ok(entries) = std::fs::read_dir(library.join(channel.dir_name())) else {
             continue;
@@ -327,6 +367,21 @@ mod tests {
         assert_eq!(b.release_cycle, "stable");
         assert_eq!(b.hash.as_deref(), Some("fbe6228777e7"));
         assert!(b.date.is_some());
+    }
+
+    #[test]
+    fn copies_and_discards_folders() {
+        let root = std::env::temp_dir().join(format!("bs-copy-{}", std::process::id()));
+        let from = root.join("blender-5.1");
+        std::fs::create_dir_all(from.join("5.1/scripts")).unwrap();
+        std::fs::write(from.join("5.1/scripts/a.py"), "x").unwrap();
+        copy_dir(&from, &root.join("copy")).unwrap();
+        discard(&from).unwrap();
+        let copied = std::fs::read_to_string(root.join("copy/5.1/scripts/a.py")).unwrap();
+        let left = std::fs::read_dir(&root).unwrap().count();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(copied, "x");
+        assert_eq!(left, 1);
     }
 
     #[test]

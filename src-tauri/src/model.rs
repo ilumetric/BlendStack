@@ -104,11 +104,11 @@ impl Version {
     pub fn parse(s: &str) -> Version {
         fn take(p: Option<&str>, suffix: &mut u8) -> u32 {
             let p = p.unwrap_or("");
-            let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Some(c) = p.chars().find(|c| c.is_ascii_alphabetic()) {
-                *suffix = c as u8;
+            let digits = p.bytes().take_while(u8::is_ascii_digit).count();
+            if let Some(c) = p.bytes().find(u8::is_ascii_alphabetic) {
+                *suffix = c;
             }
-            digits.parse().unwrap_or(0)
+            p[..digits].parse().unwrap_or(0)
         }
         let mut v = Version::default();
         let mut parts = s.trim().split('.');

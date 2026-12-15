@@ -17,17 +17,28 @@ export function ChatView() {
       void invoke("chat_hide");
       return;
     }
+    let frame = 0;
+    let last = "";
     const place = () => {
-      const r = el.getBoundingClientRect();
-      void invoke("chat_show", { x: r.left, y: r.top, width: r.width, height: r.height });
+      const { left: x, top: y, width, height } = el.getBoundingClientRect();
+      const rect = `${x} ${y} ${width} ${height}`;
+      if (rect === last) return;
+      last = rect;
+      void invoke("chat_show", { x, y, width, height });
+    };
+    // While the window is resized: at most one call per frame.
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(place);
     };
     place();
-    const ro = new ResizeObserver(place);
+    const ro = new ResizeObserver(schedule);
     ro.observe(el);
-    window.addEventListener("resize", place);
+    window.addEventListener("resize", schedule);
     return () => {
+      cancelAnimationFrame(frame);
       ro.disconnect();
-      window.removeEventListener("resize", place);
+      window.removeEventListener("resize", schedule);
     };
   }, [overlays]);
 

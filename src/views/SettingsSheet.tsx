@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { ArrowUpCircle, ExternalLink, FolderOpen, X } from "lucide-react";
 import { useStore } from "../store";
@@ -48,6 +48,17 @@ export function SettingsSheet() {
   const installing = useStore((s) => s.appUpdateProgress);
   const blendHandler = useStore((s) => s.blendHandler);
   const [args, setArgs] = useState(settings?.globalArgs ?? "");
+
+  // Closing the sheet removes the field without a blur event.
+  const typedArgs = useRef(args);
+  typedArgs.current = args;
+  useEffect(
+    () => () => {
+      const s = useStore.getState();
+      if (s.settings && typedArgs.current !== s.settings.globalArgs) void s.patchSettings({ globalArgs: typedArgs.current });
+    },
+    [],
+  );
 
   useEffect(() => {
     const s = useStore.getState();

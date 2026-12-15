@@ -51,4 +51,17 @@ export function translate(lang: string, key: MessageKey, vars?: Record<string, s
 }
 
 export type Translate = (key: MessageKey, vars?: Record<string, string | number>) => string;
+
+const translators = new Map<string, Translate>();
+
+/** The same function for a language every time, so it can be a hook dependency. */
+export function translator(lang: string): Translate {
+  let tr = translators.get(lang);
+  if (!tr) {
+    tr = (key, vars) => translate(lang, key, vars);
+    translators.set(lang, tr);
+  }
+  return tr;
+}
+
 export type { MessageKey };

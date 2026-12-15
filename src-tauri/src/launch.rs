@@ -74,13 +74,22 @@ pub fn launch(build: &InstalledBuild, settings: &Settings, file: Option<&str>) -
         cmd.creation_flags(console | CREATE_NEW_PROCESS_GROUP);
     }
 
-    cmd.spawn().map_err(|e| match e.raw_os_error() {
+    let child = cmd.spawn().map_err(|e| match e.raw_os_error() {
         // ERROR_SXS_CANT_GEN_ACTCTX: Windows refused to load Blender's bundled runtime from this folder.
         Some(14001) => msg(
-            "Windows blocked Blender from starting in this folder (side-by-side error).              Move the library to another folder in Settings → Library.",
+            "Windows blocked Blender from starting in this folder (side-by-side error). \
+             Move the library to another folder in Settings → Library.",
         ),
         _ => msg(format!("could not start Blender: {e}")),
     })?;
+    // Unix keeps an exited child as a zombie until its parent collects it.
+    #[cfg(unix)]
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+    #[cfg(not(unix))]
+    drop(child);
     Ok(())
 }
 

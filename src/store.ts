@@ -50,6 +50,7 @@ interface Store {
   files: Record<FileSection, RecentFile[] | null>;
   fileSection: FileSection;
   setFileSection(section: FileSection): void;
+  /** By `thumbKey`. */
   thumbs: Record<string, string | null>;
   tab: Tab;
   buildsChannel: RemoteChannel;
@@ -83,7 +84,7 @@ interface Store {
   loadBuilds(channel: RemoteChannel, force?: boolean): Promise<void>;
   loadNews(force?: boolean): Promise<void>;
   loadRecent(): Promise<void>;
-  loadThumb(path: string): void;
+  loadThumb(file: RecentFile): void;
   patchSettings(patch: Partial<Settings>): Promise<void>;
   download(build: RemoteBuild, replaces?: string | null): Promise<void>;
   cancelDownload(id: string): Promise<void>;
@@ -110,6 +111,21 @@ function loadSeen(): Record<SeenKey, number> {
     // Storage unavailable: badges simply start empty.
   }
   return fresh;
+}
+
+/** Builds of a channel that appeared since it was last looked at. */
+export function countNew(s: Pick<Store, "remote" | "seen">, channel: RemoteChannel): number {
+  let count = 0;
+  for (const b of s.remote[channel].list?.builds ?? []) if (b.date > s.seen[channel]) count++;
+  return count;
+}
+
+/** A saved file gets a new thumbnail. */
+export const thumbKey = (file: RecentFile) => `${file.modified}|${file.path}`;
+
+/** Keeps the old value when a reload brought the same data, so nothing redraws. */
+function unchanged<T>(before: T, after: T): T {
+  return JSON.stringify(before) === JSON.stringify(after) ? before : after;
 }
 
 let toastId = 0;
@@ -167,29 +183,7 @@ export const useStore = create<Store>((set, get) => {
       // React StrictMode mounts twice in development; listeners must register once.
       if (booting) return;
       booting = true;
-      const boot = await api.bootstrap();
-      set({
-        booted: true,
-        system: boot.system,
-        settings: boot.settings,
-        lang: resolveLanguage(boot.settings.language),
-        installed: boot.installed,
-        downloads: Object.fromEntries(boot.downloads.map((d) => [d.id, d])),
-        notifications: boot.notifications,
-      });
-      if (boot.justUpdated) get().toast(tr("toast.appUpdated", { version: boot.system.appVersion }), "success");
-
-      // Instant first paint from disk caches, then refresh in the background.
-      const channels: RemoteChannel[] = ["stable", "daily", "experimental"];
-      await Promise.all(
-        channels.map(async (c) => {
-          const cached = await api.cachedBuilds(c);
-          if (cached.fetchedAt) set((s) => ({ remote: { ...s.remote, [c]: { ...s.remote[c], list: cached } } }));
-        }),
-      );
-      const news = await api.cachedNews();
-      if (news.fetchedAt) set((s) => ({ news: { ...s.news, list: news } }));
-
+      // Before anything is read, so no change in between is missed.
       void listen<DownloadTask>("download:progress", (e) => upsertTask(e.payload));
       void listen("library:changed", () => void get().refreshInstalled());
       void listen<Settings>("settings:changed", (e) =>
@@ -207,6 +201,30 @@ export const useStore = create<Store>((set, get) => {
         set({ appUpdate: e.payload, appUpdateChecked: Date.now() }),
       );
       void listen<number>("app-update:progress", (e) => set({ appUpdateProgress: e.payload }));
+
+      const boot = await api.bootstrap();
+      set({
+        booted: true,
+        system: boot.system,
+        settings: boot.settings,
+        lang: resolveLanguage(boot.settings.language),
+        installed: boot.installed,
+        downloads: Object.fromEntries(boot.downloads.map((d) => [d.id, d])),
+        notifications: boot.notifications,
+      });
+      if (boot.justUpdated) get().toast(tr("toast.appUpdated", { version: boot.system.appVersion }), "success");
+
+      // Instant first paint from disk caches, then refresh in the background.
+      const channels: RemoteChannel[] = ["stable", "daily", "experimental"];
+      await Promise.all([
+        ...channels.map(async (c) => {
+          const cached = await api.cachedBuilds(c);
+          if (cached.fetchedAt) set((s) => ({ remote: { ...s.remote, [c]: { ...s.remote[c], list: cached } } }));
+        }),
+        api.cachedNews().then((news) => {
+          if (news.fetchedAt) set((s) => ({ news: { ...s.news, list: news } }));
+        }),
+      ]);
 
       get().queueFiles(await api.takePendingFiles());
       const refreshHandler = async () => set({ blendHandler: await api.blendHandler() });
@@ -241,7 +259,8 @@ export const useStore = create<Store>((set, get) => {
 
     async refreshInstalled() {
       try {
-        set({ installed: await api.installed() });
+        const installed = await api.installed();
+        set((s) => ({ installed: unchanged(s.installed, installed) }));
       } catch (e) {
         fail(e);
       }
@@ -277,7 +296,7 @@ export const useStore = create<Store>((set, get) => {
       } catch {
         list = [];
       }
-      set((s) => ({ files: { ...s.files, [section]: list } }));
+      set((s) => ({ files: { ...s.files, [section]: unchanged(s.files[section], list) } }));
     },
 
     setFileSection(section) {
@@ -285,13 +304,12 @@ export const useStore = create<Store>((set, get) => {
       void get().loadRecent();
     },
 
-    loadThumb(path) {
-      if (thumbRequests.has(path)) return;
-      thumbRequests.add(path);
-      api
-        .thumbnail(path)
-        .then((data) => set((s) => ({ thumbs: { ...s.thumbs, [path]: data } })))
-        .catch(() => set((s) => ({ thumbs: { ...s.thumbs, [path]: null } })));
+    loadThumb(file) {
+      const key = thumbKey(file);
+      if (thumbRequests.has(key)) return;
+      thumbRequests.add(key);
+      const done = (data: string | null) => set((s) => ({ thumbs: { ...s.thumbs, [key]: data } }));
+      api.thumbnail(file.path).then(done, () => done(null));
     },
 
     async patchSettings(patch) {

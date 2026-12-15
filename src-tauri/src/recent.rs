@@ -9,7 +9,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Clone, Debug)]
@@ -273,6 +273,22 @@ pub fn thumbnail(path: &Path, cache_dir: &Path) -> Result<Option<String>> {
     )))
 }
 
+/// Every save of a .blend file gets a new cache entry; the oldest ones go.
+pub fn prune_thumbnails(cache_dir: &Path) {
+    const KEEP: usize = 500;
+    let Ok(entries) = std::fs::read_dir(cache_dir.join("thumbs")) else {
+        return;
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort_unstable_by_key(|f| std::cmp::Reverse(f.0));
+    for (_, path) in files.iter().skip(KEEP) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     {
@@ -294,7 +310,7 @@ fn open_blend(path: &Path) -> Result<Box<dyn Read>> {
     let mut file = File::open(path)?;
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic)?;
-    let file = File::open(path)?;
+    file.rewind()?;
     Ok(match magic {
         [0x28, 0xB5, 0x2F, 0xFD] => Box::new(zstd::stream::read::Decoder::new(file)?),
         [0x1F, 0x8B, ..] => Box::new(flate2::read::GzDecoder::new(BufReader::new(file))),

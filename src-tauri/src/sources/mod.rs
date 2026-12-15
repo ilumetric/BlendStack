@@ -37,8 +37,10 @@ pub async fn get(client: &reqwest::Client, url: &str) -> Result<reqwest::Respons
     }
 }
 
-/// Lists younger than this are served from cache unless a refresh is forced.
-const BUILDS_TTL_SECS: i64 = 10 * 60;
+/// How old a cached list may be (seconds) to be served without a request.
+pub const BUILDS_TTL_SECS: i64 = 10 * 60;
+/// For checks that want fresh lists but need not repeat a request just made.
+pub const JUST_FETCHED_SECS: i64 = 60;
 const NEWS_TTL_SECS: i64 = 30 * 60;
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -83,7 +85,7 @@ impl RemoteCache {
         &self,
         client: &reqwest::Client,
         channel: Channel,
-        force: bool,
+        max_age: i64,
         include_legacy: bool,
     ) -> BuildList {
         let mut slot = self.builds[channel.index()].lock().await;
@@ -94,7 +96,7 @@ impl RemoteCache {
             }
         }
         if let Some(cached) = slot.as_ref() {
-            if !force && now() - cached.fetched_at < BUILDS_TTL_SECS && cached.error.is_none() {
+            if now() - cached.fetched_at < max_age && cached.error.is_none() {
                 return cached.clone();
             }
         }

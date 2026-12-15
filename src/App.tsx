@@ -33,22 +33,30 @@ function useDocumentClasses() {
   }, [system, theme, lang]);
 }
 
+/** The key as on a Latin layout: Ctrl+R is also Ctrl+К on a Russian keyboard. */
+function latinKey(e: KeyboardEvent): string {
+  if (e.key.length !== 1 || e.key.charCodeAt(0) < 128) return e.key.toLowerCase();
+  if (e.code === "Comma") return ",";
+  return /^(?:Key|Digit)(.)$/.exec(e.code)?.[1].toLowerCase() ?? e.key;
+}
+
 function useShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
+      const key = latinKey(e);
       const s = useStore.getState();
       // Block browser accelerators that make no sense in an app window.
-      if (e.key === "F5" || (mod && ["r", "p", "f", "g", "u", "j"].includes(e.key.toLowerCase()))) {
+      if (e.key === "F5" || (mod && ["r", "p", "f", "g", "u", "j"].includes(key))) {
         e.preventDefault();
       }
       if (!mod) return;
-      if (e.key === "1") s.setTab("library");
-      if (e.key === "2") s.setTab("builds");
-      if (e.key === "3") s.setTab("news");
-      if (e.key === "4") s.setTab("chat");
-      if (e.key === ",") s.setSettingsOpen(true);
-      if (e.key.toLowerCase() === "r") {
+      if (key === "1") s.setTab("library");
+      if (key === "2") s.setTab("builds");
+      if (key === "3") s.setTab("news");
+      if (key === "4") s.setTab("chat");
+      if (key === ",") s.setSettingsOpen(true);
+      if (key === "r") {
         if (s.tab === "builds") void s.loadBuilds(s.buildsChannel, true);
         if (s.tab === "news") void s.loadNews(true);
         if (s.tab === "library") {

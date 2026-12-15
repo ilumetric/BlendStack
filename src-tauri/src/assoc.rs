@@ -45,7 +45,7 @@ pub struct BlendHandler {
     pub active: bool,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn blend_handler() -> BlendHandler {
     #[cfg(windows)]
     {
@@ -100,7 +100,7 @@ pub fn open_default_apps(app: AppHandle) -> Result<()> {
 }
 
 /// Blender series that saved a .blend file, read from its header.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn file_series(path: String) -> Option<String> {
     crate::recent::blend_series(Path::new(&path))
 }

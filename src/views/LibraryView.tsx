@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   ChevronDown,
@@ -13,13 +13,22 @@ import {
   Search,
   Star,
 } from "lucide-react";
-import { useStore } from "../store";
+import { thumbKey, useStore } from "../store";
+import { useOverlays } from "../lib/overlay";
 import { useT, type Translate } from "../i18n";
 import { api } from "../lib/api";
 import { bestForSeries, findUpdate, resolveDefault, sortInstalled, tone } from "../lib/builds";
 import { relativeTime } from "../lib/format";
 import { buildName, cycleLabel } from "../lib/naming";
-import type { Channel, FileSection, InstalledBuild, RecentFile, RemoteBuild, Settings } from "../lib/types";
+import {
+  isActive,
+  type Channel,
+  type FileSection,
+  type InstalledBuild,
+  type RecentFile,
+  type RemoteBuild,
+  type Settings,
+} from "../lib/types";
 import { Segmented } from "../components/Segmented";
 import { Glyph } from "../components/bits";
 import { openContextMenu, openMenuAt, type MenuEntry } from "../components/Menu";
@@ -27,15 +36,21 @@ import { installedMenu, pickBlendFile, revealLabel } from "./buildMenu";
 import logo from "../assets/logo.svg";
 
 const CHANNEL_ORDER: Channel[] = ["stable", "daily", "experimental", "custom"];
+type Updates = Record<string, RemoteBuild | null>;
+interface SideProps {
+  builds: InstalledBuild[];
+  settings: Settings | null;
+  updates: Updates;
+}
+
 const RAIL_KEY = "blendstack.libraryCollapsed";
 
 /** Collapsed sidebar: the default build first, every installed build after it.
     A vertical rail beside the files; a horizontal strip above them in a narrow window. */
-function Rail({ builds, settings }: { builds: InstalledBuild[]; settings: Settings | null }) {
+function Rail({ builds, settings, updates }: SideProps) {
   const tr = useT();
   const launch = useStore((s) => s.launch);
   const setTab = useStore((s) => s.setTab);
-  const updates = useUpdates(builds);
   const current = resolveDefault(builds, settings);
   if (!current) {
     return (
@@ -70,18 +85,20 @@ function Rail({ builds, settings }: { builds: InstalledBuild[]; settings: Settin
   );
 }
 
-function useUpdates(installed: InstalledBuild[]) {
-  const remote = useStore((s) => s.remote);
+function useUpdates(installed: InstalledBuild[]): Updates {
+  const stable = useStore((s) => s.remote.stable.list);
+  const daily = useStore((s) => s.remote.daily.list);
+  const experimental = useStore((s) => s.remote.experimental.list);
   return useMemo(() => {
     const lists: Partial<Record<Channel, RemoteBuild[]>> = {
-      stable: remote.stable.list?.builds,
-      daily: remote.daily.list?.builds,
-      experimental: remote.experimental.list?.builds,
+      stable: stable?.builds,
+      daily: daily?.builds,
+      experimental: experimental?.builds,
     };
-    const map: Record<string, RemoteBuild | null> = {};
+    const map: Updates = {};
     for (const b of installed) map[b.id] = findUpdate(b, lists, installed);
     return map;
-  }, [remote, installed]);
+  }, [stable, daily, experimental, installed]);
 }
 
 function subtitle(b: InstalledBuild, tr: Translate, lang: string): string[] {
@@ -96,11 +113,10 @@ function subtitle(b: InstalledBuild, tr: Translate, lang: string): string[] {
   return parts;
 }
 
-function Hero({ builds, settings }: { builds: InstalledBuild[]; settings: Settings | null }) {
+function Hero({ builds, settings, updates }: SideProps) {
   const tr = useT();
   const launch = useStore((s) => s.launch);
   const patchSettings = useStore((s) => s.patchSettings);
-  const updates = useUpdates(builds);
   const current = resolveDefault(builds, settings);
   if (!current) return null;
 
@@ -180,7 +196,7 @@ function EmptyHero() {
   );
 }
 
-function InstalledRow({ build, update }: { build: InstalledBuild; update: RemoteBuild | null }) {
+const InstalledRow = memo(function InstalledRow({ build, update }: { build: InstalledBuild; update: RemoteBuild | null }) {
   const tr = useT();
   const lang = useStore((s) => s.lang);
   const settings = useStore((s) => s.settings);
@@ -189,7 +205,7 @@ function InstalledRow({ build, update }: { build: InstalledBuild; update: Remote
   const updating = useStore((s) => (update ? s.downloads[update.id] : undefined));
   const favorite = settings?.favorites.includes(build.id);
   const isDefault = settings?.defaultBuild === build.id;
-  const busy = updating && ["queued", "downloading", "verifying", "extracting"].includes(updating.state);
+  const busy = updating && isActive(updating);
 
   return (
     <div
@@ -238,9 +254,9 @@ function InstalledRow({ build, update }: { build: InstalledBuild; update: Remote
       </div>
     </div>
   );
-}
+});
 
-function RecentCard({
+const RecentCard = memo(function RecentCard({
   file,
   builds,
   fallback,
@@ -251,7 +267,7 @@ function RecentCard({
 }) {
   const tr = useT();
   const lang = useStore((s) => s.lang);
-  const thumb = useStore((s) => s.thumbs[file.path]);
+  const thumb = useStore((s) => s.thumbs[thumbKey(file)]);
   const loadThumb = useStore((s) => s.loadThumb);
   const launch = useStore((s) => s.launch);
   const labels = useStore((s) => s.settings?.labels);
@@ -259,8 +275,8 @@ function RecentCard({
   const target = bestForSeries(builds, file.series, fallback, defaultBuild);
 
   useEffect(() => {
-    if (thumb === undefined) loadThumb(file.path);
-  }, [file.path, thumb, loadThumb]);
+    if (thumb === undefined) loadThumb(file);
+  }, [file, thumb, loadThumb]);
 
   const menu = (e: React.MouseEvent) => {
     const items: MenuEntry[] = [{ heading: tr("menu.openWith") }];
@@ -305,7 +321,7 @@ function RecentCard({
       </div>
     </button>
   );
-}
+});
 
 export function LibraryView() {
   const tr = useT();
@@ -368,8 +384,8 @@ export function LibraryView() {
   return (
     <div className={`view library${collapsed ? " collapsed" : ""}`}>
       <aside className="library-side">
-        {collapsed && <Rail builds={installed} settings={settings} />}
-        {!collapsed && (installed.length ? <Hero builds={installed} settings={settings} /> : <EmptyHero />)}
+        {collapsed && <Rail builds={installed} settings={settings} updates={updates} />}
+        {!collapsed && (installed.length ? <Hero builds={installed} settings={settings} updates={updates} /> : <EmptyHero />)}
 
         {!collapsed && installed.length > 0 && (
           <>
@@ -455,13 +471,18 @@ export function LibraryView() {
 }
 
 function KeyLaunch({ onLaunch }: { onLaunch: () => void }) {
+  const action = useRef(onLaunch);
+  useEffect(() => {
+    action.current = onLaunch;
+  });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") onLaunch();
+      // Not from behind an open sheet or menu.
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !useOverlays.getState().count) action.current();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onLaunch]);
+  }, []);
   return null;
 }
 

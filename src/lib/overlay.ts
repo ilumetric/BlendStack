@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { create } from "zustand";
 
 /**
@@ -7,10 +7,27 @@ import { create } from "zustand";
  */
 export const useOverlays = create<{ count: number }>(() => ({ count: 0 }));
 
-export function useOverlay(active = true) {
+type Layer = { current: (() => void) | undefined };
+
+/** Open overlays, topmost last: Escape closes only that one. */
+const layers: Layer[] = [];
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") layers.at(-1)?.current?.();
+});
+
+export function useOverlay(active = true, onEscape?: () => void) {
+  const layer = useRef(onEscape);
+  useEffect(() => {
+    layer.current = onEscape;
+  });
   useEffect(() => {
     if (!active) return;
-    useOverlays.setState((s) => ({ count: s.count + 1 }));
-    return () => useOverlays.setState((s) => ({ count: Math.max(0, s.count - 1) }));
+    layers.push(layer);
+    useOverlays.setState({ count: layers.length });
+    return () => {
+      layers.splice(layers.lastIndexOf(layer), 1);
+      useOverlays.setState({ count: layers.length });
+    };
   }, [active]);
 }

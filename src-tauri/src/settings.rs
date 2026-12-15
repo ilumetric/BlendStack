@@ -89,6 +89,19 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Reads the settings file. One that cannot be parsed is kept next to it
+    /// as `settings.json.bad`: the next change would overwrite it for good.
+    pub fn load(path: &Path) -> Settings {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Settings::default();
+        };
+        parse_json(&bytes).unwrap_or_else(|e| {
+            log::error!("settings file is damaged, using defaults: {e}");
+            let _ = std::fs::copy(path, path.with_extension("json.bad"));
+            Settings::default()
+        })
+    }
+
     /// Moves per-build preferences from one build id to another (used after an update).
     pub fn transfer_build(&mut self, from: &str, to: &str) {
         if self.default_build.as_deref() == Some(from) {
@@ -246,12 +259,13 @@ fn self_contained_root() -> Option<PathBuf> {
 pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
     std::fs::read(path)
         .ok()
-        .and_then(|bytes| {
-            // Tolerate a UTF-8 BOM (files edited in Notepad and friends).
-            let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            serde_json::from_slice(bytes).ok()
-        })
+        .and_then(|bytes| parse_json(&bytes).ok())
         .unwrap_or_default()
+}
+
+/// Tolerates a UTF-8 BOM (files edited in Notepad and friends).
+fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
+    serde_json::from_slice(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes))
 }
 
 /// Writes JSON atomically so a crash never leaves a half-written file behind.
@@ -263,4 +277,23 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_a_damaged_settings_file() {
+        let dir = std::env::temp_dir().join(format!("bs-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        std::fs::write(&file, "\u{feff}{\"theme\": \"dark\"}").unwrap();
+        assert_eq!(Settings::load(&file).theme, "dark");
+        std::fs::write(&file, "{\"theme\": ").unwrap();
+        assert_eq!(Settings::load(&file).theme, "system");
+        let kept = std::fs::read_to_string(dir.join("settings.json.bad")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(kept, "{\"theme\": ");
+    }
 }

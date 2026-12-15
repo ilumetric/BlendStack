@@ -1,4 +1,7 @@
 //! IPC commands exposed to the UI.
+//!
+//! A plain command runs on the main thread and holds up the window; the ones
+//! that read the disk are `(async)`, which runs them on a worker thread.
 
 use crate::download::{self, DownloadTask};
 use crate::error::{msg, Result};
@@ -7,11 +10,12 @@ use crate::model::{now, Channel, InstalledBuild, RemoteBuild};
 use crate::notifications::AppNotification;
 use crate::recent::{self, RecentFile};
 use crate::settings::Settings;
-use crate::sources::{BuildList, NewsList};
+use crate::sources::{BuildList, NewsList, BUILDS_TTL_SECS};
 use crate::state::{emit_library_changed, emit_settings_changed, AppState};
 use crate::{watcher, window};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_opener::OpenerExt;
@@ -62,7 +66,7 @@ fn system_info(state: &AppState) -> SystemInfo {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_bootstrap(state: State<'_, AppState>) -> Bootstrap {
     Bootstrap {
         settings: state.settings(),
@@ -70,13 +74,18 @@ pub fn get_bootstrap(state: State<'_, AppState>) -> Bootstrap {
         installed: state.installed(),
         downloads: state.downloads.list(),
         notifications: state.notifications.list(),
-        just_updated: crate::updater::JUST_UPDATED.load(std::sync::atomic::Ordering::SeqCst),
+        just_updated: crate::updater::JUST_UPDATED.load(Ordering::SeqCst),
     }
 }
 
 /// Called once the UI has painted, so the window never flashes empty.
 #[tauri::command]
 pub fn app_ready(app: AppHandle, state: State<'_, AppState>) {
+    // Both the static frame and the UI report; the window comes up once.
+    static READY: AtomicBool = AtomicBool::new(false);
+    if READY.swap(true, Ordering::SeqCst) {
+        return;
+    }
     log::info!("ui ready {} ms after start", crate::since_start());
     if !state.started_hidden {
         crate::tray::show_main(&app);
@@ -96,23 +105,26 @@ pub fn update_settings(
     patch: serde_json::Value,
 ) -> Result<Settings> {
     let before = state.settings();
-    let mut merged = serde_json::to_value(&before)?;
-    if let (Some(target), Some(patch)) = (merged.as_object_mut(), patch.as_object()) {
-        for (k, v) in patch {
-            target.insert(k.clone(), v.clone());
+    // Merged into the settings as they are when written, so a change made
+    // meanwhile (a launch, a finished update) is not undone.
+    let saved = state.try_update_settings(|current| {
+        let mut merged = serde_json::to_value(&*current)?;
+        if let (Some(target), serde_json::Value::Object(patch)) = (merged.as_object_mut(), patch) {
+            target.extend(patch);
         }
-    }
-    let mut next: Settings = serde_json::from_value(merged)?;
-    // Folders inside the app folder are stored relative to it.
-    if next
-        .library_path
-        .as_deref()
-        .is_some_and(|p| !p.trim().is_empty())
-    {
-        let resolved = state.paths.library(&next);
-        next.library_path = state.paths.library_setting(&resolved);
-    }
-    let saved = state.update_settings(|s| *s = next)?;
+        let mut next: Settings = serde_json::from_value(merged)?;
+        // Folders inside the app folder are stored relative to it.
+        if next
+            .library_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            let resolved = state.paths.library(&next);
+            next.library_path = state.paths.library_setting(&resolved);
+        }
+        *current = next;
+        Ok(())
+    })?;
 
     if before.launch_at_login != saved.launch_at_login {
         let autolaunch = app.autolaunch();
@@ -143,12 +155,12 @@ pub fn update_settings(
     Ok(saved)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_installed(state: State<'_, AppState>) -> Vec<InstalledBuild> {
     state.installed()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_cached_builds(state: State<'_, AppState>, channel: Channel) -> BuildList {
     state.cache.cached_builds(channel)
 }
@@ -160,13 +172,14 @@ pub async fn get_builds(
     force: bool,
 ) -> Result<BuildList> {
     let legacy = state.settings().show_legacy_stable;
+    let max_age = if force { 0 } else { BUILDS_TTL_SECS };
     Ok(state
         .cache
-        .builds(&state.http, channel, force, legacy)
+        .builds(&state.http, channel, max_age, legacy)
         .await)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_cached_news(state: State<'_, AppState>) -> NewsList {
     state.cache.cached_news()
 }
@@ -206,10 +219,15 @@ pub fn launch_by_id(app: &AppHandle, id: &str, file: Option<&str>) -> Result<()>
     let build = state
         .find_installed(id)
         .ok_or_else(|| msg("build not found"))?;
+    launch(app, &build, file)
+}
+
+fn launch(app: &AppHandle, build: &InstalledBuild, file: Option<&str>) -> Result<()> {
+    let state = app.state::<AppState>();
     let settings = state.settings();
     let icon_build = build.clone();
     std::thread::spawn(move || crate::assoc::on_launch(&icon_build));
-    crate::launch::launch(&build, &settings, file)?;
+    crate::launch::launch(build, &settings, file)?;
     let saved = state.update_settings(|s| {
         s.last_launched.insert(build.id.clone(), now());
     })?;
@@ -236,7 +254,7 @@ pub fn open_files(app: &AppHandle, files: Vec<String>) -> Vec<String> {
     let mut rest = Vec::new();
     for file in files {
         let opened = crate::launch::build_for_file(Path::new(&file), &installed, &settings)
-            .map(|b| launch_by_id(app, &b.id, Some(&file)));
+            .map(|b| launch(app, b, Some(&file)));
         match opened {
             Some(Ok(())) => {}
             Some(Err(e)) => {
@@ -249,7 +267,7 @@ pub fn open_files(app: &AppHandle, files: Vec<String>) -> Vec<String> {
     rest
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn launch_build(app: AppHandle, id: String, file: Option<String>) -> Result<()> {
     launch_by_id(&app, &id, file.as_deref())
 }
@@ -311,7 +329,7 @@ pub async fn move_library(
 }
 
 /// Adds an existing Blender installation (folder or executable) to the library.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn import_build(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -340,7 +358,7 @@ pub fn import_build(
         .ok_or_else(|| msg("could not read the imported build"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reveal_path(app: AppHandle, path: String) -> Result<()> {
     let p = PathBuf::from(&path);
     if !p.exists() {

@@ -76,6 +76,11 @@ export type TaskState =
   | "failed"
   | "cancelled";
 
+/** Still running: not done, failed or cancelled. */
+export function isActive(task: DownloadTask): boolean {
+  return task.state === "queued" || task.state === "downloading" || task.state === "verifying" || task.state === "extracting";
+}
+
 export interface DownloadTask {
   id: string;
   build: RemoteBuild;

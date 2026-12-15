@@ -2,7 +2,7 @@ import { Download, Play, RotateCcw } from "lucide-react";
 import { useStore } from "../store";
 import { useT } from "../i18n";
 import { installedFor } from "../lib/builds";
-import type { RemoteBuild } from "../lib/types";
+import { isActive, type RemoteBuild } from "../lib/types";
 import { Ring } from "./bits";
 
 /** GET → progress ring → OPEN, App Store style. */
@@ -14,8 +14,7 @@ export function BuildAction({ build, replaces }: { build: RemoteBuild; replaces?
   const cancel = useStore((s) => s.cancelDownload);
   const launch = useStore((s) => s.launch);
 
-  const active = task && ["queued", "downloading", "verifying", "extracting"].includes(task.state);
-  if (active) {
+  if (task && isActive(task)) {
     const value =
       task.state === "downloading" && task.total > 0 && task.received > 0
         ? task.received / task.total

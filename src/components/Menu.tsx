@@ -43,7 +43,7 @@ export function openMenuAt(el: HTMLElement, items: MenuEntry[], alignRight = fal
 export function MenuHost() {
   const open = useMenu((s) => s.open);
   const close = useMenu((s) => s.close);
-  useOverlay(!!open);
+  useOverlay(!!open, close);
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
@@ -67,7 +67,6 @@ export function MenuHost() {
       if (!ref.current?.contains(e.target as Node)) close();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close();
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
         const items = Array.from(ref.current?.querySelectorAll<HTMLButtonElement>(".menu-item") ?? []);

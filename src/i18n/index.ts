@@ -1,12 +1,11 @@
 import { useStore } from "../store";
-import { translate, type MessageKey, type Translate } from "./core";
+import { translate, translator, type MessageKey, type Translate } from "./core";
 
 export { LANGUAGES, languageDirection, resolveLanguage, translate } from "./core";
 export type { MessageKey, Translate } from "./core";
 
 export function useT(): Translate {
-  const lang = useStore((s) => s.lang);
-  return (key, vars) => translate(lang, key, vars);
+  return translator(useStore((s) => s.lang));
 }
 
 /** For use outside React components (toasts, callbacks). */
