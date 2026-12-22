@@ -8,6 +8,7 @@ mod launch;
 mod library;
 mod model;
 mod notifications;
+mod picker;
 mod recent;
 mod settings;
 mod sources;
@@ -21,7 +22,8 @@ mod window;
 
 use settings::{write_json, AppPaths, Settings};
 use state::AppState;
-use tauri::{Emitter, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_log::{Target, TargetKind};
 
@@ -92,6 +94,65 @@ fn open_without_ui(paths: &AppPaths, files: Vec<String>) -> Vec<String> {
     rest
 }
 
+fn create_main_window(app: &AppHandle) -> error::Result<()> {
+    let state = app.state::<AppState>();
+    let settings = state.settings();
+    // Opens with its final size, theme and material right away.
+    let config = window::main_config(app)?;
+    let config = window::prepare(app, config, &settings, state.started_hidden);
+    window::builder(app, &config, &state.paths, &settings)?.build()?;
+    Ok(())
+}
+
+/// What runs besides the main window: tray icon, update checks, chat.
+fn start_services(app: &AppHandle) -> error::Result<()> {
+    let state = app.state::<AppState>();
+    let library_dir = state.library();
+    let cache_dir = state.paths.cache_dir.clone();
+    std::thread::spawn(move || {
+        library::sweep(&library_dir);
+        recent::prune_thumbnails(&cache_dir);
+    });
+    assoc::repair_in_background(app);
+    tray::create(app)?;
+    #[cfg(windows)]
+    {
+        let handle = app.clone();
+        toast::init(move || notifications::clicked(&handle));
+    }
+    watcher::spawn(app.clone());
+    chat::spawn_background(app.clone());
+    Ok(())
+}
+
+/// Brings up the main window; when only the file picker runs so far, starts
+/// the rest of the app first.
+fn show_app(app: &AppHandle) {
+    static STARTING: AtomicBool = AtomicBool::new(false);
+    if app.get_webview_window("main").is_some() {
+        tray::show_main(app);
+        return;
+    }
+    if STARTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // Off the main thread: a WebView created from an event handler deadlocks.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = create_main_window(&app) {
+            log::error!("could not create the main window: {e}");
+            STARTING.store(false, Ordering::SeqCst);
+            return;
+        }
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Err(e) = start_services(&handle) {
+                log::error!("could not start background services: {e}");
+            }
+        });
+    });
+}
+
 /// Process start, for startup timing in the log.
 pub static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
@@ -131,12 +192,23 @@ pub fn run() {
             if given && rest.is_empty() {
                 return;
             }
+            let state = app.state::<AppState>();
             if !rest.is_empty() {
-                let state = app.state::<AppState>();
+                // With no builds at all there is nothing to pick from: the
+                // main window is the place to get one.
+                if !state.installed().is_empty() {
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = picker::open(&app, rest) {
+                            log::error!("could not ask for a build: {e}");
+                        }
+                    });
+                    return;
+                }
                 state.pending_files.lock().unwrap().extend(rest);
                 let _ = app.emit("files:opened", ());
             }
-            tray::show_main(app);
+            show_app(app);
         }))
         .plugin(
             tauri_plugin_log::Builder::new()
@@ -159,55 +231,23 @@ pub fn run() {
         ))
         .setup(move |app| {
             let settings = Settings::load(&paths.settings_file());
-            let library_dir = paths.library(&settings);
-
             let hidden = launched_hidden && settings.start_minimized;
-            let state = AppState::new(paths.clone(), settings.clone(), hidden)?;
-            state.pending_files.lock().unwrap().extend(files);
+            let state = AppState::new(paths, settings, hidden)?;
             app.manage(state);
 
-            // The window is created here rather than from the config so its
-            // WebView profile can live next to the app data, and so it opens
-            // with its final size, theme and material right away.
-            let config = app
-                .config()
-                .app
-                .windows
-                .iter()
-                .find(|w| w.label == "main")
-                .cloned()
-                .ok_or_else(|| error::msg("main window missing from tauri.conf.json"))?;
-            let config = window::prepare(app.handle(), config, &settings, hidden);
-            // Look hints for public/boot.js, so the first frame is already right.
-            let hints = serde_json::json!({
-                "os": std::env::consts::OS,
-                "translucent": window::translucent(&settings),
-                "theme": settings.theme,
-            });
-            let mut builder = WebviewWindowBuilder::from_config(app.handle(), &config)?
-                .initialization_script(format!("window.__BLENDSTACK__ = {hints};"));
-            if paths.root.is_some() {
-                builder = builder.data_directory(paths.webview_dir());
+            // A file to pick a build for needs only the small picker window.
+            if !files.is_empty() && !app.state::<AppState>().installed().is_empty() {
+                picker::open(app.handle(), files)?;
+                return Ok(());
             }
-            builder.build()?;
-
-            let cache_dir = paths.cache_dir.clone();
-            std::thread::spawn(move || {
-                library::sweep(&library_dir);
-                recent::prune_thumbnails(&cache_dir);
-            });
-            assoc::repair_in_background(app.handle());
-            tray::create(app.handle())?;
-            #[cfg(windows)]
-            {
-                let handle = app.handle().clone();
-                toast::init(move || notifications::clicked(&handle));
-            }
-            watcher::spawn(app.handle().clone());
-            chat::spawn_background(app.handle().clone());
+            let state = app.state::<AppState>();
+            state.pending_files.lock().unwrap().extend(files);
+            create_main_window(app.handle())?;
+            start_services(app.handle())?;
             Ok(())
         })
         .on_window_event(|window, event| match event {
+            _ if window.label() != "main" => {}
             WindowEvent::CloseRequested { api, .. } => {
                 window::save_geometry(window.app_handle());
                 let state = window.state::<AppState>();
@@ -248,6 +288,9 @@ pub fn run() {
             commands::clear_notifications,
             commands::check_now,
             commands::take_pending_files,
+            picker::take_picker_files,
+            picker::picker_fit,
+            picker::close_picker,
             assoc::register_blend_files,
             assoc::blend_handler,
             assoc::set_blend_handler,

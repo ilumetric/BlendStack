@@ -225,8 +225,13 @@ pub fn launch_by_id(app: &AppHandle, id: &str, file: Option<&str>) -> Result<()>
 fn launch(app: &AppHandle, build: &InstalledBuild, file: Option<&str>) -> Result<()> {
     let state = app.state::<AppState>();
     let settings = state.settings();
-    let icon_build = build.clone();
-    std::thread::spawn(move || crate::assoc::on_launch(&icon_build));
+    if app.get_webview_window("main").is_some() {
+        let icon_build = build.clone();
+        std::thread::spawn(move || crate::assoc::on_launch(&icon_build));
+    } else {
+        // Only the file picker is open: the app quits right after the launch.
+        crate::assoc::on_launch(build);
+    }
     crate::launch::launch(build, &settings, file)?;
     let saved = state.update_settings(|s| {
         s.last_launched.insert(build.id.clone(), now());

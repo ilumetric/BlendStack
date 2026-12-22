@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { FileBox } from "lucide-react";
 import { useStore } from "./store";
-import { languageDirection, t, useT } from "./i18n";
+import { t, useT } from "./i18n";
 import { api, errorText } from "./lib/api";
 import { TitleBar } from "./components/TitleBar";
 import { MenuHost } from "./components/Menu";
@@ -14,24 +14,9 @@ import { BuildsView } from "./views/BuildsView";
 import { NewsView } from "./views/NewsView";
 import { ChatView } from "./views/ChatView";
 import { useOverlay } from "./lib/overlay";
+import { useDocumentClasses } from "./lib/document";
 import { SettingsSheet } from "./views/SettingsSheet";
 import { OpenWithSheet } from "./views/OpenWithSheet";
-
-function useDocumentClasses() {
-  const system = useStore((s) => s.system);
-  const theme = useStore((s) => s.settings?.theme);
-  const lang = useStore((s) => s.lang);
-  useEffect(() => {
-    const root = document.documentElement;
-    root.classList.toggle("translucent", !!system?.translucent);
-    root.classList.forEach((c) => c.startsWith("os-") && root.classList.remove(c));
-    if (system) root.classList.add(`os-${system.os}`);
-    if (theme && theme !== "system") root.dataset.theme = theme;
-    else delete root.dataset.theme;
-    root.lang = lang;
-    root.dir = languageDirection(lang);
-  }, [system, theme, lang]);
-}
 
 /** The key as on a Latin layout: Ctrl+R is also Ctrl+К on a Russian keyboard. */
 function latinKey(e: KeyboardEvent): string {

@@ -1699,6 +1699,35 @@ html:not(.translucent) .card {
   width: min(400px, calc(100vw - 48px));
 }
 
+/* The sheet as a window of its own (picker.html): the window is the frame. */
+.picker {
+  height: 100%;
+  overflow: hidden;
+  background: var(--window-tint);
+}
+
+html:not(.translucent) .picker {
+  background: var(--window-bg);
+}
+
+.picker .sheet {
+  width: 100%;
+  max-height: none;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  animation: none;
+}
+
+.picker .toasts {
+  width: calc(100% - 24px);
+  bottom: 12px;
+}
+
+.picker .toast {
+  border-radius: var(--radius-lg);
+}
+
 @keyframes sheet-in {
   from {
     opacity: 0;

@@ -6,7 +6,7 @@ use crate::watcher::cycle_label;
 use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Wry};
+use tauri::{AppHandle, Manager, WebviewWindow, Wry};
 
 const TRAY_ID: &str = "main";
 const QUICK_LAUNCH: usize = 8;
@@ -31,11 +31,15 @@ pub fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
-        let _ = w.set_focus();
-        #[cfg(windows)]
-        if let Ok(hwnd) = w.hwnd() {
-            bring_to_front(hwnd.0);
-        }
+        focus(&w);
+    }
+}
+
+pub fn focus(window: &WebviewWindow) {
+    let _ = window.set_focus();
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        bring_to_front(hwnd.0);
     }
 }
 

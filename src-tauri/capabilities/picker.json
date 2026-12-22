@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "picker",
+  "description": "Permissions for the small window that asks which Blender opens a file",
+  "windows": ["picker"],
+  "permissions": ["core:default", "core:window:allow-start-dragging"]
+}

@@ -88,7 +88,8 @@ interface Store {
   patchSettings(patch: Partial<Settings>): Promise<void>;
   download(build: RemoteBuild, replaces?: string | null): Promise<void>;
   cancelDownload(id: string): Promise<void>;
-  launch(build: InstalledBuild, file?: string | null): Promise<void>;
+  /** Resolves to whether Blender started. */
+  launch(build: InstalledBuild, file?: string | null): Promise<boolean>;
   removeBuild(build: InstalledBuild): Promise<void>;
   importBuild(path: string): Promise<void>;
   queueFiles(paths: string[]): void;
@@ -344,8 +345,10 @@ export const useStore = create<Store>((set, get) => {
       try {
         await api.launch(build.id, file);
         get().toast(tr("toast.launching", { name: nameOf(build) }), "info");
+        return true;
       } catch (e) {
         fail(e);
+        return false;
       }
     },
 

@@ -17,6 +17,8 @@ export default defineConfig({
   envPrefix: ["VITE_", "TAURI_ENV_*"],
   build: {
     target: "es2022",
+    // picker.html is the small "open with" window.
+    rollupOptions: { input: ["index.html", "picker.html"] },
     minify: !process.env.TAURI_ENV_DEBUG,
     sourcemap: !!process.env.TAURI_ENV_DEBUG,
   },
