@@ -102,12 +102,20 @@ export interface RecentFile {
   modified: number;
   size: number;
   series: string;
-  kind: "recent" | "autosave" | "session" | "backup";
+  kind: "recent" | "autosave" | "session" | "backup" | "file";
   /** N of a `.blendN` backup. */
   backup: number | null;
 }
 
-export type FileSection = "recent" | "recovery" | "backups";
+/** A folder the user added to the Library. */
+export interface FileFolder {
+  path: string;
+  /** Tab title; empty for the folder's own name. */
+  name: string;
+}
+
+/** A list in the Library: one of Blender's own, or a folder the user added. */
+export type FileSection = "recent" | "recovery" | "backups" | `folder:${string}`;
 
 export interface AppNotification {
   id: string;
@@ -148,6 +156,7 @@ export interface Settings {
   buildArgs: Record<string, string>;
   lastLaunched: Record<string, number>;
   externalBuilds: string[];
+  fileFolders: FileFolder[];
 }
 
 export interface SystemInfo {

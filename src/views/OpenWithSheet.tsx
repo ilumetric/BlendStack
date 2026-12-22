@@ -46,7 +46,9 @@ export function OpenWith({ file, dragRegion }: { file: string; dragRegion?: "dee
   }, [file]);
   const fileSeries =
     savedWith ??
-    [...(lists.recent ?? []), ...(lists.recovery ?? []), ...(lists.backups ?? [])].find((r) => r.path === file)?.series ??
+    Object.values(lists)
+      .flatMap((list) => list ?? [])
+      .find((r) => r.path === file)?.series ??
     "";
   const seriesInstalled = !!fileSeries && installed.some((b) => series(b.version) === fileSeries);
   const fallback = resolveDefault(installed, settings);

@@ -401,6 +401,15 @@ pub async fn get_recent_files(section: Option<String>) -> Result<Vec<RecentFile>
     .map_err(|e| msg(e.to_string()))
 }
 
+/// .blend files in one of the user's folders; `None` when it can't be read
+/// (deleted, or on a drive that isn't connected).
+#[tauri::command]
+pub async fn get_folder_files(path: String) -> Result<Option<Vec<RecentFile>>> {
+    tauri::async_runtime::spawn_blocking(move || recent::folder(Path::new(&path), 300))
+        .await
+        .map_err(|e| msg(e.to_string()))
+}
+
 #[tauri::command]
 pub async fn get_thumbnail(state: State<'_, AppState>, path: String) -> Result<Option<String>> {
     let cache = state.paths.cache_dir.clone();

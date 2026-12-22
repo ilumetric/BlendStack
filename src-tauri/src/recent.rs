@@ -1,16 +1,17 @@
 //! Files for the Library: recent files from Blender's own `recent-files.txt`
 //! lists, recovery files Blender leaves in its temp folder (autosaves and the
 //! last session), backups next to recent files (`.blend1`, `.blend2`, …),
-//! and the thumbnails embedded in .blend files.
+//! .blend files in folders the user added, and the thumbnails embedded in .blend files.
 
 use crate::error::{msg, Result};
 use base64::Engine;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -23,7 +24,8 @@ pub struct RecentFile {
     pub size: u64,
     /// Blender series that saved the file, e.g. `5.1`.
     pub series: String,
-    /// `recent`, `autosave`, `session` (last session) or `backup`.
+    /// `recent`, `autosave`, `session` (last session), `backup` or `file`
+    /// (from a folder the user added).
     pub kind: String,
     /// Backup number for `.blendN` files.
     pub backup: Option<u32>,
@@ -204,6 +206,101 @@ pub fn backups(limit: usize) -> Vec<RecentFile> {
     files
 }
 
+/// How long a folder is searched; a whole drive or a slow network share
+/// shows what was found by then.
+const FOLDER_TIME: Duration = Duration::from_secs(8);
+
+/// .blend files in a folder and its subfolders, newest first. `None` when the
+/// folder can't be read.
+pub fn folder(root: &Path, limit: usize) -> Option<Vec<RecentFile>> {
+    let started = Instant::now();
+    let mut found = Vec::new();
+    std::fs::read_dir(root).ok()?;
+    let mut queue = VecDeque::from([root.to_path_buf()]);
+    // Level by level, so files near the top are found first.
+    'search: while let Some(dir) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if started.elapsed() > FOLDER_TIME {
+                log::warn!("stopped searching {} for files: too large", root.display());
+                break 'search;
+            }
+            // Links are not followed: they may lead back up.
+            let Ok(kind) = e.file_type() else { continue };
+            let path = e.path();
+            if kind.is_dir() {
+                if !skipped_dir(&e) {
+                    queue.push_back(path);
+                }
+            } else if path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("blend"))
+            {
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                if meta.is_file() {
+                    let online = online_only(&meta);
+                    let file = entry(&path, &meta, stem(&path), String::new(), "file");
+                    found.push((file, online));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|(f, _)| std::cmp::Reverse(f.modified));
+    found.truncate(limit);
+
+    // Headers are read side by side: one at a time is slow on a network share.
+    let chunk = found.len().div_ceil(8).max(1);
+    std::thread::scope(|s| {
+        for part in found.chunks_mut(chunk) {
+            s.spawn(move || {
+                for (file, online) in part {
+                    if !*online {
+                        file.series = blend_series(Path::new(&file.path)).unwrap_or_default();
+                    }
+                }
+            });
+        }
+    });
+    Some(found.into_iter().map(|(f, _)| f).collect())
+}
+
+/// Hidden and system folders hold no projects (`.git`, `$RECYCLE.BIN`, …).
+fn skipped_dir(e: &std::fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN: u32 = 0x2;
+        if e.metadata()
+            .is_ok_and(|m| m.file_attributes() & HIDDEN != 0)
+        {
+            return true;
+        }
+    }
+    let name = e.file_name();
+    let name = name.to_string_lossy();
+    name.starts_with(['.', '$'])
+}
+
+/// A cloud drive's file that isn't on this computer: reading it downloads it.
+fn online_only(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const OFFLINE: u32 = 0x1000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+        meta.file_attributes() & (OFFLINE | RECALL_ON_DATA_ACCESS) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 /// Blender series that wrote a .blend file, read from its header.
 pub fn blend_series(path: &Path) -> Option<String> {
     let mut head = [0u8; 17];
@@ -251,7 +348,7 @@ pub fn thumbnail(path: &Path, cache_dir: &Path) -> Result<Option<String>> {
 
     let png = if let Ok(bytes) = std::fs::read(&cached) {
         bytes
-    } else if empty_marker.exists() {
+    } else if empty_marker.exists() || online_only(&meta) {
         return Ok(None);
     } else {
         std::fs::create_dir_all(&thumbs)?;
@@ -432,6 +529,34 @@ mod tests {
 
 #[cfg(test)]
 mod list_tests {
+    #[test]
+    fn finds_blend_files_in_a_folder() {
+        let root = std::env::temp_dir().join(format!("bs-folder-{}", std::process::id()));
+        let sub = root.join("Props").join("Chair");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("Scene.blend"), b"BLENDER-v405rest of it").unwrap();
+        std::fs::write(sub.join("Chair.BLEND"), b"BLENDER17-01v0502").unwrap();
+        std::fs::write(root.join("Scene.blend1"), b"BLENDER-v405").unwrap();
+        std::fs::write(root.join("notes.txt"), b"").unwrap();
+        std::fs::write(root.join(".git").join("x.blend"), b"").unwrap();
+        let files = super::folder(&root, 10);
+        let limited = super::folder(&root, 1);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let mut found: Vec<_> = files
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.name, f.folder, f.series))
+            .collect();
+        found.sort();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], ("Chair".into(), "Chair".into(), "5.2".into()));
+        assert_eq!((found[1].0.as_str(), found[1].2.as_str()), ("Scene", "4.5"));
+        assert_eq!(limited.unwrap().len(), 1);
+        assert!(super::folder(&root, 10).is_none());
+    }
+
     /// `cargo test lists_real_files -- --ignored --nocapture` prints the
     /// three Library lists for the current user.
     #[test]

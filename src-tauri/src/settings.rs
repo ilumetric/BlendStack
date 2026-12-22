@@ -49,6 +49,8 @@ pub struct Settings {
     pub build_args: HashMap<String, String>,
     pub last_launched: HashMap<String, i64>,
     pub external_builds: Vec<String>,
+    /// The user's own folders in the Library, next to Recent and Backups.
+    pub file_folders: Vec<FileFolder>,
     /// Last window position and size.
     pub window: Option<WindowGeometry>,
 }
@@ -83,6 +85,7 @@ impl Default for Settings {
             build_args: HashMap::new(),
             last_launched: HashMap::new(),
             external_builds: Vec::new(),
+            file_folders: Vec::new(),
             window: None,
         }
     }
@@ -130,6 +133,14 @@ impl Settings {
         self.build_args.remove(id);
         self.last_launched.remove(id);
     }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FileFolder {
+    pub path: String,
+    /// Tab title; empty for the folder's own name.
+    pub name: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]

@@ -43,6 +43,8 @@ export const api = {
   openUrl: (url: string) => invoke<void>("open_url", { url }),
 
   recentFiles: (section: FileSection) => invoke<RecentFile[]>("get_recent_files", { section }),
+  /** `null` when the folder can't be read. */
+  folderFiles: (path: string) => invoke<RecentFile[] | null>("get_folder_files", { path }),
   thumbnail: (path: string) => invoke<string | null>("get_thumbnail", { path }),
 
   notifications: () => invoke<AppNotification[]>("get_notifications"),

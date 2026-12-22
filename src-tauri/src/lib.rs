@@ -282,6 +282,7 @@ pub fn run() {
             commands::reveal_path,
             commands::open_url,
             commands::get_recent_files,
+            commands::get_folder_files,
             commands::get_thumbnail,
             commands::get_notifications,
             commands::mark_notifications_read,

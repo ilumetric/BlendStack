@@ -46,10 +46,13 @@ interface Store {
   news: { list: NewsList | null; loading: boolean };
   downloads: Record<string, DownloadTask>;
   notifications: AppNotification[];
-  /** Library file lists; `null` until loaded. */
-  files: Record<FileSection, RecentFile[] | null>;
+  /** Library file lists; missing until loaded, `null` for a folder that can't be read. */
+  files: Partial<Record<FileSection, RecentFile[] | null>>;
   fileSection: FileSection;
   setFileSection(section: FileSection): void;
+  /** Adds folders to the Library and shows the first of them. */
+  addFolders(paths: string[]): Promise<void>;
+  removeFolder(path: string): Promise<void>;
   /** By `thumbKey`. */
   thumbs: Record<string, string | null>;
   tab: Tab;
@@ -124,6 +127,8 @@ export function countNew(s: Pick<Store, "remote" | "seen">, channel: RemoteChann
 /** A saved file gets a new thumbnail. */
 export const thumbKey = (file: RecentFile) => `${file.modified}|${file.path}`;
 
+export const folderSection = (path: string): FileSection => `folder:${path}`;
+
 /** Keeps the old value when a reload brought the same data, so nothing redraws. */
 function unchanged<T>(before: T, after: T): T {
   return JSON.stringify(before) === JSON.stringify(after) ? before : after;
@@ -162,7 +167,7 @@ export const useStore = create<Store>((set, get) => {
     news: { list: null, loading: false },
     downloads: {},
     notifications: [],
-    files: { recent: null, recovery: null, backups: null },
+    files: {},
     fileSection: "recent",
     thumbs: {},
     tab: "library",
@@ -291,9 +296,11 @@ export const useStore = create<Store>((set, get) => {
 
     async loadRecent() {
       const section = get().fileSection;
-      let list: RecentFile[];
+      let list: RecentFile[] | null;
       try {
-        list = await api.recentFiles(section);
+        list = await (section.startsWith("folder:")
+          ? api.folderFiles(section.slice("folder:".length))
+          : api.recentFiles(section));
       } catch {
         list = [];
       }
@@ -303,6 +310,27 @@ export const useStore = create<Store>((set, get) => {
     setFileSection(section) {
       set({ fileSection: section });
       void get().loadRecent();
+    },
+
+    async addFolders(paths) {
+      if (!paths.length) return;
+      const known = get().settings?.fileFolders ?? [];
+      const added = paths.filter((p) => !known.some((f) => f.path === p));
+      if (added.length)
+        await get().patchSettings({ fileFolders: [...known, ...added.map((path) => ({ path, name: "" }))] });
+      get().setFileSection(folderSection(paths[0]));
+    },
+
+    async removeFolder(path) {
+      const section = folderSection(path);
+      if (get().fileSection === section) get().setFileSection("recent");
+      const fileFolders = (get().settings?.fileFolders ?? []).filter((f) => f.path !== path);
+      await get().patchSettings({ fileFolders });
+      set((s) => {
+        const files = { ...s.files };
+        delete files[section];
+        return { files };
+      });
     },
 
     loadThumb(file) {

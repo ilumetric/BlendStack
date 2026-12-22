@@ -9,11 +9,14 @@ import {
   MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Play,
+  Plus,
   Search,
   Star,
+  X,
 } from "lucide-react";
-import { thumbKey, useStore } from "../store";
+import { folderSection, thumbKey, useStore } from "../store";
 import { useOverlays } from "../lib/overlay";
 import { useT, type Translate } from "../i18n";
 import { api } from "../lib/api";
@@ -23,6 +26,7 @@ import { buildName, cycleLabel } from "../lib/naming";
 import {
   isActive,
   type Channel,
+  type FileFolder,
   type FileSection,
   type InstalledBuild,
   type RecentFile,
@@ -32,6 +36,7 @@ import {
 import { Segmented } from "../components/Segmented";
 import { Glyph } from "../components/bits";
 import { openContextMenu, openMenuAt, type MenuEntry } from "../components/Menu";
+import { promptDialog } from "../components/Dialogs";
 import { installedMenu, pickBlendFile, revealLabel } from "./buildMenu";
 import logo from "../assets/logo.svg";
 
@@ -274,8 +279,20 @@ const RecentCard = memo(function RecentCard({
   const defaultBuild = useStore((s) => s.settings?.defaultBuild ?? null);
   const target = bestForSeries(builds, file.series, fallback, defaultBuild);
 
+  // Read when the card comes into view: a folder may hold hundreds of files.
+  const card = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (thumb === undefined) loadThumb(file);
+    if (thumb !== undefined || !card.current) return;
+    const seen = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        seen.disconnect();
+        loadThumb(file);
+      },
+      { rootMargin: "300px" },
+    );
+    seen.observe(card.current);
+    return () => seen.disconnect();
   }, [file, thumb, loadThumb]);
 
   const menu = (e: React.MouseEvent) => {
@@ -304,6 +321,7 @@ const RecentCard = memo(function RecentCard({
 
   return (
     <button
+      ref={card}
       className="file-card"
       title={file.path}
       disabled={!target}
@@ -323,12 +341,119 @@ const RecentCard = memo(function RecentCard({
   );
 });
 
+/** "D:\Projects\Props" → "Props"; a drive root stays as it is. */
+const folderName = (f: FileFolder) => f.name || f.path.split(/[\\/]/).filter(Boolean).at(-1) || f.path;
+
+function folderMenu(folder: FileFolder, tr: Translate): MenuEntry[] {
+  const s = useStore.getState();
+  return [
+    { label: revealLabel(tr), icon: <FolderOpen size={14} />, onSelect: () => api.reveal(folder.path).catch(() => {}) },
+    {
+      label: tr("menu.rename"),
+      icon: <Pencil size={14} />,
+      onSelect: async () => {
+        const value = await promptDialog({
+          title: tr("library.folder.name"),
+          placeholder: folderName({ ...folder, name: "" }),
+          value: folder.name,
+        });
+        if (value === null) return;
+        const folders = useStore.getState().settings?.fileFolders ?? [];
+        await s.patchSettings({
+          fileFolders: folders.map((f) => (f.path === folder.path ? { ...f, name: value.trim() } : f)),
+        });
+      },
+    },
+    { separator: true },
+    { label: tr("common.remove"), icon: <X size={14} />, onSelect: () => s.removeFolder(folder.path) },
+  ];
+}
+
+/** Blender's own lists, then the folders the user added. */
+function FileTabs() {
+  const tr = useT();
+  const section = useStore((s) => s.fileSection);
+  const setSection = useStore((s) => s.setFileSection);
+  const addFolders = useStore((s) => s.addFolders);
+  const folders = useStore((s) => s.settings?.fileFolders) ?? [];
+  const current = folders.find((f) => folderSection(f.path) === section);
+  const strip = useRef<HTMLDivElement>(null);
+
+  // More folders than fit: the row scrolls, with the wheel too.
+  useEffect(() => {
+    const el = strip.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaX || el.scrollWidth <= el.clientWidth) return;
+      e.preventDefault();
+      el.scrollLeft += e.deltaY;
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
+  // The selected tab stays in view, also when the window gets narrower.
+  useEffect(() => {
+    const el = strip.current;
+    if (!el) return;
+    const reveal = (behavior: ScrollBehavior) =>
+      el.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest", behavior });
+    reveal("smooth");
+    let width = el.clientWidth;
+    const resized = new ResizeObserver(() => {
+      if (el.clientWidth === width) return;
+      width = el.clientWidth;
+      reveal("instant");
+    });
+    resized.observe(el);
+    return () => resized.disconnect();
+  }, [section, folders.length]);
+
+  const add = async () => {
+    const picked = await open({ directory: true, multiple: true });
+    if (picked) await addFolders(picked);
+  };
+
+  return (
+    <div className="file-tabs">
+      <div className="file-tabs-strip" ref={strip}>
+        <Segmented<FileSection>
+          value={section}
+          onChange={setSection}
+          segments={[
+            { value: "recent", label: tr("library.section.recent") },
+            { value: "recovery", label: tr("library.section.recovery") },
+            { value: "backups", label: tr("library.section.backups") },
+            ...folders.map((f, i) => ({
+              value: folderSection(f.path),
+              label: <span className="folder-tab">{folderName(f)}</span>,
+              tooltip: f.path,
+              separated: i === 0,
+              onContextMenu: (e: React.MouseEvent) => openContextMenu(e, folderMenu(f, tr)),
+            })),
+          ]}
+        />
+      </div>
+      {current && (
+        <button
+          className="icon-btn"
+          aria-label="More"
+          onClick={(e) => openMenuAt(e.currentTarget, folderMenu(current, tr))}
+        >
+          <MoreHorizontal size={17} />
+        </button>
+      )}
+      <button className="icon-btn" title={tr("library.folder.add")} onClick={add}>
+        <Plus size={17} />
+      </button>
+    </div>
+  );
+}
+
 export function LibraryView() {
   const tr = useT();
   const installed = useStore((s) => s.installed);
   const settings = useStore((s) => s.settings);
   const section = useStore((s) => s.fileSection);
-  const setSection = useStore((s) => s.setFileSection);
   const files = useStore((s) => s.files[s.fileSection]);
   const launch = useStore((s) => s.launch);
   const importBuild = useStore((s) => s.importBuild);
@@ -436,25 +561,26 @@ export function LibraryView() {
           >
             {collapsed ? <PanelLeftOpen size={17} className="flip-rtl" /> : <PanelLeftClose size={17} className="flip-rtl" />}
           </button>
-          <Segmented<FileSection>
-            value={section}
-            onChange={setSection}
-            segments={[
-              { value: "recent", label: tr("library.section.recent") },
-              { value: "recovery", label: tr("library.section.recovery") },
-              { value: "backups", label: tr("library.section.backups") },
-            ]}
-          />
-          <span className="spacer" />
-          <button className="btn" onClick={openFile} disabled={!installed.length}>
+          <FileTabs />
+          <button className="btn" title={tr("library.openFile")} onClick={openFile} disabled={!installed.length}>
             <FileBox size={14} />
-            {tr("library.openFile")}
+            <span className="label">{tr("library.openFile")}</span>
           </button>
         </div>
-        {files && files.length === 0 && (
+        {(files === null || files?.length === 0) && (
           <div className="placeholder">
             <FileBox size={36} strokeWidth={1.3} />
-            {tr(section === "recovery" ? "library.recovery.empty" : section === "backups" ? "library.backups.empty" : "library.recent.empty")}
+            {tr(
+              files === null
+                ? "library.folder.missing"
+                : section === "recovery"
+                  ? "library.recovery.empty"
+                  : section === "backups"
+                    ? "library.backups.empty"
+                    : section === "recent"
+                      ? "library.recent.empty"
+                      : "library.folder.empty",
+            )}
           </div>
         )}
         <div className="files-grid" key={section}>

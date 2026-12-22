@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 
 export interface Segment<T extends string> {
   value: T;
@@ -7,6 +7,10 @@ export interface Segment<T extends string> {
   dot?: boolean;
   /** Tooltip shown when the label is reduced to an icon (narrow window). */
   title?: string;
+  tooltip?: string;
+  /** Divider before this segment. */
+  separated?: boolean;
+  onContextMenu?: (e: MouseEvent) => void;
 }
 
 interface Props<T extends string> {
@@ -47,21 +51,25 @@ export function Segmented<T extends string>({ value, segments, onChange, large }
         <div className={`segmented-thumb${thumb.slide ? " slide" : ""}`} style={{ left: thumb.left, width: thumb.width }} />
       )}
       {segments.map((s) => (
-        <button
-          key={s.value}
-          ref={(el) => {
-            refs.current[s.value] = el;
-          }}
-          role="tab"
-          aria-selected={s.value === value}
-          className={s.value === value ? "on" : ""}
-          data-compact-tip={s.title}
-          onClick={() => onChange(s.value)}
-        >
-          {s.label}
-          {!!s.badge && <span className="seg-badge">{s.badge > 99 ? "99+" : s.badge}</span>}
-          {!s.badge && s.dot && <span className="seg-dot" />}
-        </button>
+        <Fragment key={s.value}>
+          {s.separated && <span className="segmented-sep" />}
+          <button
+            ref={(el) => {
+              refs.current[s.value] = el;
+            }}
+            role="tab"
+            aria-selected={s.value === value}
+            className={s.value === value ? "on" : ""}
+            data-compact-tip={s.title}
+            data-tip={s.tooltip}
+            onClick={() => onChange(s.value)}
+            onContextMenu={s.onContextMenu}
+          >
+            {s.label}
+            {!!s.badge && <span className="seg-badge">{s.badge > 99 ? "99+" : s.badge}</span>}
+            {!s.badge && s.dot && <span className="seg-dot" />}
+          </button>
+        </Fragment>
       ))}
     </div>
   );
